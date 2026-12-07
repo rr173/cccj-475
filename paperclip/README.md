@@ -9,6 +9,12 @@
 > 支持按片实取、余料拆分查看、报坏取消/判废/召回与缺片补配、并发串行化与重启
 > 持久化。详见文末「余料配套发放」一节；示例 `scrap_demo.py`、测试
 > `test_scrapkit.py`。
+>
+> **展板叠贴返修（拼贴课展板）已并入本后端**：在编号固定格面的展板上登记已发放
+> 纸片的首次贴入、按格揭层的共边组旋转移贴、挂展/撤展/待撤展状态机，报坏联动
+> 到具体板格与纸层（含被盖住的层）并自动撤展，污损随实物隔离、完好板可重新
+> 挂展；每层保留原余料编号+基准格位与移动轨迹。详见文末「展板叠贴返修」一节；
+> 本机 HTTP 用例 `board_demo.py`、测试 `test_boards.py`（27 项）。
 
 ## 运行
 
@@ -154,3 +160,136 @@ H 形拆成碎片，另一套预约仍在大碎片上办理；紫片报坏取消
 - 污损是独立于库存状态的 `bad` 标记：已实取格保留 `PICKED`（耗用不回滚），
   已发放套料走召回而非改账；旧落点用 `damage_resolved` 与历史行隔离，
   补配后的新落点不会被旧格位的重复报坏误伤。
+
+---
+
+# 展板叠贴返修（多块展板 · 纸层台账 · 挂展状态机）
+
+拼贴作品装在多块有编号、固定整数格面的展板上，新板为空。老师把**已发放套料单中
+实际交付的纸片**首次贴到板上；返修时把来源板上一组共边相连的格按每格指定层数
+从最上层连续揭取，整组顺时针直角旋转后移到另一块板。系统以**格级纸层台账**记录
+每一层的原余料编号、原余料基准格位与实时污损状态，因此纸片被分开（同一片的不同
+格落在不同板/格）或再次旋转后，仍能逐格说清实物去向。
+
+## 运行与验证
+
+```bash
+python3 server.py --port 8000 --db paperclip.db   # 启动后端（新表自动建立）
+python3 board_demo.py                                # 本机 HTTP 完整用例（自起自停，含重启）
+python3 test_boards.py                               # 27 项 unittest（HTTP+并发+重启+示例）
+```
+
+`board_demo.py` 用五块余料夹具走完整故事：朱红多米诺+靛蓝 2×2 叠贴甲板 →
+叠贴的一部分（两格各揭 2 层）旋 90° 移到乙板并把蓝方“分开” → 甲板挂展冻结
+（改动 409）→ 非法移贴（超层/越界/不连通/同板）整次拒绝 → 补登朱红基准格
+(2,3) 污损，精确指出它在乙板 (1,1) 被蓝层盖住的底层 → 丙板叠贴挂展后补登
+藤紫 (9,3)，挂展中的丙板同事务自动转「待撤展」→ 确认撤回 → 含污损叠贴旋 90°
+移到乙板隔离 → 丙板剩余完好层重新挂展（同套料召回在途也允许）→ 红/蓝叠贴再旋
+180° 二次移到丁板 → 重放最早贴入/移贴 `request_id` 返回原回执 → 重启同 db 核对。
+
+## 概念与状态机
+
+- **展板 `boards`**：`code`（编号，唯一，可省略自动 `板#id`）、`width/height`
+  （1~80 整数格）、状态：
+  - `IDLE` 未挂展（新板、已正常撤展、已确认撤回）——可贴入/移贴；
+  - `HANGING` 挂展中——纸层冻结，贴入与移贴（无论作为来源或目标板）一律 409；
+  - `WITHDRAW_PENDING` 待撤展——报坏命中挂展板任一层时由报坏事务自动转入；
+    必须先 `POST /boards/{id}/withdraw` 确认撤回才允许返修。
+- **挂展资格 `can_hang`**（查询时实时计算，不存冗余标志）：板上至少有一层纸
+  （`occupied_cells>0`）且全板所有纸层对应的 `scrap_cells.bad=0`（污损是独立
+  于板台账的实时标记，补登即生效，被盖住的层同样计入）。`POST /boards/{id}/hang`
+  再次校验，不满足返回 409 与 `hang_blockers`（`EMPTY` / `DAMAGED_LAYERS` 及
+  逐格受影响层）。
+- **纸层 `board_layers`**：一行一个纸层实例，主键稳定 `layer_id`；字段
+  `board_id/r/c/pos`（同格自底向上序号）、`kit_id/piece_ord/placement_id`、
+  `scrap_id/base_r/base_c`（原余料基准格）、`paste_id`（首次贴入凭证）、
+  `move_id`（最近移贴凭证）、`trail_json`（每次移贴的
+  `{move_id,from_board,from_cell,to_board,to_cell}` 轨迹）。移贴是**原地更新**
+  这些行，不删不建，故层身份跨多次移动/旋转保持。
+- **首次贴入凭证 `board_pastes`**：`UNIQUE(kit_id,piece_ord)` 保证一片已发放
+  纸片只能首次贴入一次；凭证保存旋转角、目标左上角与逐格
+  `{scrap_id,base_cell,board_cell,layer_id}` 映射。
+- **移贴凭证 `board_moves`**：保存来源格组、每格揭层数（`peel`）、旋转角、
+  目标左上角与逐格 `{src_cell,dst_cell,peel,layer_ids(底→顶)}`。
+- **几何约定**：片形/格组先归一化到最小行列为 0；顺时针直角旋转与既有
+  `rotated_shape` 同一矩阵约定 `(r,c)→(c,-r)` 后再归一化（纯旋转、无镜像）；
+  `position=[r,c]` 永远指**旋转后格形外接框左上角**。贴入用“实际交付落点”
+  `placements.cells_json`（该片从余料剪下的真实基准格集）归一化后旋转；
+  移贴用来源板格组自身旋转。旋转是双射，逐格对应由
+  `rotation_point_map/map_shape_to_board` 保留。
+- **揭层与叠放顺序**：每格按 `pos` 取栈，指定正数 `k` 必须 `1≤k≤栈高`，
+  取最顶层连续 `k` 层（切片保持原底→顶顺序）；来源格其余下层不动。移动层在
+  目标格按原底→顶顺序追加到已有层之上（新 `pos` 从目标格当前最大序号 +1）。
+  不同来源格映射到不同目标格。
+
+## HTTP API（展板叠贴）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/boards` | 登记展板：`{code?,name?,width,height,request_id?}` → 201 `{op_seq,board}`；编号重复 409、格面非法 400 |
+| GET | `/boards` | 全部展板（含每格底→顶纸层、`grid_view` 速览、`can_hang`、`hang_blockers`、events）与 `hangable_ids` |
+| GET | `/boards/{id}` | 单块展板完整台账（逐格层列表：`layer_id`、`scrap_id`、`scrap_color`、`base_cell`、`bad`、`kit_id/piece_ord`、`from_bottom/from_top`、`trail`） |
+| POST | `/boards/{id}/paste` | 首次贴入：`{kit_id,piece_ord,rotation∈{0,90,180,270},position:[r,c] 或 {r,c},request_id?}` |
+| POST | `/boards/{id}/move` | 移贴（路径 id 为来源板）：`{target_board_id,cells:[[r,c]…共边组],peel:[k…] 与 cells 平行（也接受 `"r,c":k` 映射或 `layers:[{cell,layers}]`）,rotation,position,request_id?}` |
+| POST | `/boards/{id}/hang` | 申请挂展；HANGING 重复调用幂等；空板/有污损层 409 |
+| POST | `/boards/{id}/withdraw` | 撤展（HANGING→IDLE）或确认撤回（WITHDRAW_PENDING→IDLE）；IDLE 重复调用幂等 |
+
+`POST /scraps/{id}/damage`（沿用原报坏入口）的响应新增 **`board_impacts`**：
+
+```json
+"board_impacts": [{
+  "board_id": 2, "code": "乙", "status_before": "IDLE", "status_after": "IDLE",
+  "auto_withdrawn": false,
+  "hits": [{"layer_id": 1, "cell": [1,1], "pos_from_bottom": 1, "stack_height": 2,
+            "scrap_id": 1, "base_cell": [2,3], "kit_id": 1, "piece_ord": 0}]
+}]
+```
+
+挂展中的受影响板在**同一事务**内转为 `WITHDRAW_PENDING`（`auto_withdrawn=true`，
+另记 `BOARD_AUTO_WITHDRAW` ops 与板事件）；原有的套料取消/判废/召回联动与
+`kits.recall` 记录完全不变。`GET /scraps/{id}` 新增 `board_locations`，可从
+原余料基准格反查其当前所在板格与层位。
+
+### 贴入请求示例
+
+```bash
+curl -X POST localhost:8000/boards/1/paste -H 'Content-Type: application/json' -d '{
+  "request_id": "paste-k1-red", "kit_id": 1, "piece_ord": 0,
+  "rotation": 0, "position": [1,1]}'
+# 201 {paste_id, op_seq, receipt:{mapping:[
+#   {scrap_id:1,base_cell:[2,3],board_cell:[1,1],layer_id:1}, …]}, board:{…}}
+```
+
+### 移贴请求示例（两格各揭 2 层，旋 90°，左上角 [1,1]）
+
+```bash
+curl -X POST localhost:8000/boards/1/move -H 'Content-Type: application/json' -d '{
+  "request_id": "move-A-B-1", "target_board_id": 2,
+  "cells": [[1,1],[1,2]], "peel": [2,2],
+  "rotation": 90, "position": [1,1]}'
+# 201 {move_id, op_seq, receipt:{mapping:[
+#   {src_cell:[1,1],dst_cell:[1,1],peel:2,layer_ids:[1,3]},
+#   {src_cell:[1,2],dst_cell:[2,1],peel:2,layer_ids:[2,4]}]},
+#  source_board:{…}, target_board:{…}}
+```
+
+## 一致性与纪律
+
+- 所有展板写操作与报坏联动都在同一把进程级 `LOCK` + `BEGIN IMMEDIATE` 事务内
+  串行提交；移贴先完成全部取证与校验（板状态、格组连通、层数、目标越界）再写，
+  任一条件不满足整体回滚，**不会留下半次移贴**。`/ops` 的自增 `seq` 即并发办理
+  与补登污损的一致顺序（`BOARD_CREATED/PASTED/MOVED/HUNG/WITHDRAW/CONFIRM_
+  WITHDRAW/AUTO_WITHDRAW` 与 `SCRAP_DAMAGE_REPORTED` 同台账）。
+- 贴入/移贴携带 `request_id` 时走 `idem` 幂等表：重送同一成功确认返回**原回执**
+  （原 `paste_id/move_id/op_seq/映射` 快照），即使纸层之后又被移过或服务重启；
+  失败请求不存幂等键，修正后可重试。
+- 贴入前置：套料单已发放（`kits.distributed_at` 非空）且该片当前交付落点
+  `kit_pieces.status=PICKED`、`placements.state=PICKED`；该片从未有过
+  `board_pastes`；其实际交付格无 `bad=1`（已报坏的片不能首次贴入）。
+- 污损标记不回滚任何库存/发放事实，也不阻止移贴——老师正是靠移贴把污损层转到
+  未挂展板隔离；能否挂展只看目标板当前各层的实时 `bad`。因此受影响材料移走后，
+  即使同一套料的其他片仍污损或套料处于 `RECALL_PENDING`，剩余完好板仍可挂展。
+- 全部状态落 SQLite（新表随 `init_db` 自动 `CREATE TABLE IF NOT EXISTS`），
+  重启后按板查询、幂等重放、召回记录均保持。`test_boards.py` 含 27 项
+  （纯几何 5 + 登记/贴入/移贴/挂展返修/并发/重启 21 + 示例脚本 1），
+  与 `test_scrapkit.py` 23 项合计 50 项全部通过。

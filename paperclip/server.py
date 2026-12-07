@@ -399,6 +399,43 @@ def rotated_shape(cells, deg):
     return sorted(s)
 
 
+def rotation_point_map(cells, deg):
+    """带身份的顺时针直角旋转映射。
+
+    输入一组格（任意坐标，内部先按最小行/列归一化），返回
+    {输入归一化格 (r,c): 旋转并再次归一化后的格 (rr,cc)}。
+    与 rotated_shape 同一几何（(r,c)->(c,-r) 顺时针），但保留每个格的对应关系，
+    供贴入/移贴把“原余料基准格 / 来源板格”逐格映射到目标板格。
+    """
+    k = (int(deg) // 90) % 4
+    norm = normalize_cells(cells)
+    mapped = {}
+    for cell in norm:
+        rr, cc = cell
+        for _ in range(k):
+            rr, cc = cc, -rr
+        mapped[cell] = (rr, cc)
+    min_r = min(v[0] for v in mapped.values())
+    min_c = min(v[1] for v in mapped.values())
+    return {src: (rr - min_r, cc - min_c) for src, (rr, cc) in mapped.items()}
+
+
+def map_shape_to_board(base_cells, deg, pos_r, pos_c):
+    """把一组实际纸片基准格（原余料坐标）旋转 deg 后，以外接框左上角 (pos_r,pos_c)
+    放到板上。返回 [(base_cell, board_cell), ...]（按基准格排序），越界由调用方判定。"""
+    base = sorted({(int(r), int(c)) for r, c in base_cells})
+    mr = min(r for r, c in base)
+    mc = min(c for r, c in base)
+    norm = {(r - mr, c - mc) for r, c in base}
+    rmap = rotation_point_map(norm, deg)
+    out = []
+    for b in base:
+        n = (b[0] - mr, b[1] - mc)
+        rr, cc = rmap[n]
+        out.append((b, (pos_r + rr, pos_c + cc)))
+    return out
+
+
 def validate_piece_spec(p):
     """校验一片申请：颜色 + 共边连通格形 + 允许旋转。返回规范化规格 dict。"""
     if not isinstance(p, dict):
@@ -642,6 +679,55 @@ CREATE TABLE IF NOT EXISTS ops(
   kind TEXT, ref TEXT, request_id TEXT, payload TEXT, created_at REAL);
 CREATE TABLE IF NOT EXISTS idem(
   key TEXT PRIMARY KEY, code INT, response TEXT, created_at REAL);
+
+-- ===== 展板叠贴子系统（拼贴作品上板 / 揭层移贴 / 挂展返修） =====
+-- 展板：固定 W×H 整数格面；status = IDLE(未挂展,可改动) / HANGING(挂展中,纸层冻结)
+--       / WITHDRAW_PENDING(污损触发的待撤展,须先确认撤回才能返修)
+CREATE TABLE IF NOT EXISTS boards(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT UNIQUE,                  -- 展板编号（甲/乙/A1…），可空则自动生成
+  name TEXT DEFAULT '',
+  width INT NOT NULL, height INT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'IDLE',
+  hang_at REAL, withdraw_at REAL,
+  created_at REAL);
+-- 首次贴入凭证：一片已发放纸片只能首次贴入一次（UNIQUE(kit_id,piece_ord)）
+CREATE TABLE IF NOT EXISTS board_pastes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  board_id INT NOT NULL,
+  kit_id INT NOT NULL, piece_ord INT NOT NULL,
+  placement_id INT, scrap_id INT NOT NULL,
+  rotation INT NOT NULL, pos_r INT NOT NULL, pos_c INT NOT NULL,  -- 旋转后外接框左上角
+  mapping_json TEXT NOT NULL,        -- [{scrap_id,base_cell,norm_cell,board_cell,layer_id}]
+  request_id TEXT, op_seq INT,
+  created_at REAL,
+  UNIQUE(kit_id, piece_ord));
+-- 一次移贴凭证：来源共边格组 + 每格揭层数 + 旋转/目标；mapping 记录每个揭取层的去向
+CREATE TABLE IF NOT EXISTS board_moves(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_board_id INT NOT NULL, target_board_id INT NOT NULL,
+  rotation INT NOT NULL, pos_r INT NOT NULL, pos_c INT NOT NULL,
+  group_json TEXT NOT NULL,          -- 来源格组（排序 [r,c]）
+  peel_json TEXT NOT NULL,           -- { "r,c": k } 每格从最上层连续揭取的正数层
+  mapping_json TEXT NOT NULL,        -- [{src_cell,dst_cell,layer_ids(底→顶)}]
+  request_id TEXT UNIQUE, op_seq INT,
+  created_at REAL);
+-- 格级纸层台账：一行 = 某个原余料基准格对应的一片纸层实例；
+-- 移贴时原地更新 board/r/c（稳定 layer_id 贯穿“分开/再次旋转”），pos 为同格自底向上序号
+CREATE TABLE IF NOT EXISTS board_layers(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  board_id INT NOT NULL, r INT NOT NULL, c INT NOT NULL,
+  pos INT NOT NULL DEFAULT 0,
+  kit_id INT, piece_ord INT, placement_id INT,
+  scrap_id INT NOT NULL, base_r INT NOT NULL, base_c INT NOT NULL,
+  paste_id INT, move_id INT,
+  trail_json TEXT DEFAULT '[]',      -- 移贴轨迹 [{move_id,from_board,from_cell,to_board,to_cell}]
+  created_at REAL);
+CREATE INDEX IF NOT EXISTS idx_board_layers_cell ON board_layers(board_id,r,c,pos);
+CREATE INDEX IF NOT EXISTS idx_board_layers_scrap ON board_layers(scrap_id,base_r,base_c);
+CREATE TABLE IF NOT EXISTS board_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  board_id INT, type TEXT, payload TEXT, created_at REAL);
 """
 
 
@@ -1108,6 +1194,8 @@ def scrap_json(conn, sid):
                 "affected": json.loads(r["affected_json"] or "[]"), "at": r["created_at"]}
                for r in conn.execute(
                    "SELECT * FROM scrap_damage WHERE scrap_id=? ORDER BY id", (sid,))]
+    board_locations = [board_layer_view(conn, lr) for lr in conn.execute(
+        "SELECT * FROM board_layers WHERE scrap_id=? ORDER BY board_id,r,c,pos,id", (sid,))]
     return {"id": sid, "paper_id": sc["paper_id"], "color": sc["color"], "note": sc["note"],
             "source": {"sheet_id": sc["sheet_id"], "seq": sc["seq"],
                        "sheet_status": sheet["status"] if sheet else None,
@@ -1116,6 +1204,7 @@ def scrap_json(conn, sid):
             "width": sc["width"], "height": sc["height"],
             "cells": [list(c) for c in sorted(cells)],
             "counts": counts, "fragments": fragments, "damage_reports": reports,
+            "board_locations": board_locations,
             "created_at": sc["created_at"]}
 
 
@@ -1712,12 +1801,17 @@ def act_scrap_damage(sid, body):
                 recall["affected"].extend(hits)
                 conn.execute("UPDATE kits SET recall_json=? WHERE id=?",
                              (json.dumps(recall, ensure_ascii=False), kid))
+            # 展板台账联动：报坏基准格若已贴在板上任一层（含被盖住的层），
+            # 标明当前板格与受影响层；挂展中的板同事务转待撤展。
+            board_impacts = scan_board_damage(conn, sid, coord_set, did, req)
             conn.execute("UPDATE scrap_damage SET affected_json=? WHERE id=?",
                          (json.dumps(affected, ensure_ascii=False), did))
             opseq = record_op(conn, "SCRAP_DAMAGE_REPORTED", sid, req,
-                              {"cells": bad_coords, "affected": affected})
+                              {"cells": bad_coords, "affected": affected,
+                               "board_impacts": board_impacts})
             obj = {"damage_id": did, "op_seq": opseq, "scrap_id": sid,
-                   "cells": bad_coords, "affected": affected, "scrap": scrap_json(conn, sid)}
+                   "cells": bad_coords, "affected": affected,
+                   "board_impacts": board_impacts, "scrap": scrap_json(conn, sid)}
             if req:
                 idem_store(conn, f"damage:{sid}:{req}", 200, obj)
             conn.commit()
@@ -1741,6 +1835,621 @@ def act_list_ops(limit=500):
                                   "at": r["created_at"]} for r in reversed(rows)]}
         finally:
             conn.close()
+
+
+# ---------------------------------------------------------------- 展板叠贴子系统
+BOARD_IDLE = "IDLE"                # 未挂展：空板 / 已撤展 / 已确认撤回，可改动纸层
+BOARD_HANGING = "HANGING"          # 挂展中：纸层冻结，任何贴入/移贴都拒绝
+BOARD_PENDING = "WITHDRAW_PENDING"  # 污损触发的待撤展：先确认撤回才能返修
+BOARD_STATUS_ZH = {BOARD_IDLE: "未挂展", BOARD_HANGING: "挂展中", BOARD_PENDING: "待撤展"}
+BOARD_MAX_SIDE = 80
+
+
+def add_board_event(conn, bid, etype, payload):
+    conn.execute("INSERT INTO board_events(board_id,type,payload,created_at) VALUES(?,?,?,?)",
+                 (bid, etype, json.dumps(payload, ensure_ascii=False), time.time()))
+
+
+def parse_board_position(body, key="position"):
+    """目标位置 = 旋转后格形外接框左上角 [r,c]；接受 [r,c] 或 {r,c}/{row,col}。"""
+    pos = body.get(key, body.get("pos"))
+    if isinstance(pos, dict):
+        pr = pos.get("r", pos.get("row"))
+        pc = pos.get("c", pos.get("col"))
+    elif isinstance(pos, (list, tuple)) and len(pos) == 2:
+        pr, pc = pos
+    else:
+        raise ApiError(400, "必须提供目标位置 position=[r,c]（旋转后外接框左上角）")
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (pr, pc)):
+        raise ApiError(400, "位置坐标必须是整数 [r,c]")
+    return int(pr), int(pc)
+
+
+def parse_peel_spec(body, group):
+    """解析“各格要揭取的层数”，返回 {cell: positive_int}。
+
+    支持：
+      peel: [k0,k1,...]（与 cells 平行）/ {"r,c": k} 映射；
+      peel_counts: 平行列表别名；
+      layers: [{"cell":[r,c], "layers":k} | {"cell":[r,c],"count":k}]。
+    """
+    gset = set(group)
+    result = {}
+    raw = body.get("peel", body.get("peel_counts"))
+    if isinstance(raw, list):
+        if len(raw) != len(group):
+            raise ApiError(400, f"peel 列表长度必须与来源格组数一致（{len(group)}）")
+        for cell, k in zip(group, raw):
+            if not isinstance(k, int) or isinstance(k, bool) or k <= 0:
+                raise ApiError(400, f"格 {list(cell)} 的揭取层数必须是正整数")
+            result[cell] = k
+    elif isinstance(raw, dict):
+        for key, k in raw.items():
+            try:
+                rs, cs = str(key).split(",")
+                cell = (int(rs), int(cs))
+            except Exception:
+                raise ApiError(400, f"peel 映射键必须是 'r,c'：{key!r}")
+            if cell not in gset:
+                raise ApiError(400, f"peel 指定格 {list(cell)} 不在来源格组内")
+            if not isinstance(k, int) or isinstance(k, bool) or k <= 0:
+                raise ApiError(400, f"格 {list(cell)} 的揭取层数必须是正整数")
+            result[cell] = k
+    elif isinstance(body.get("layers"), list):
+        for item in body["layers"]:
+            if not isinstance(item, dict) or not isinstance(item.get("cell"), (list, tuple)) \
+                    or len(item["cell"]) != 2:
+                raise ApiError(400, "layers 项必须是 {cell:[r,c], layers:k}")
+            cell = (int(item["cell"][0]), int(item["cell"][1]))
+            k = item.get("layers", item.get("count"))
+            if cell not in gset:
+                raise ApiError(400, f"layers 指定格 {list(cell)} 不在来源格组内")
+            if not isinstance(k, int) or isinstance(k, bool) or k <= 0:
+                raise ApiError(400, f"格 {list(cell)} 的揭取层数必须是正整数")
+            result[cell] = k
+    else:
+        raise ApiError(400, "必须提供各格揭取层数 peel（与 cells 平行的正整数列表）")
+    missing = [list(c) for c in group if c not in result]
+    if missing:
+        raise ApiError(400, f"以下来源格缺少揭取层数: {missing}")
+    return result
+
+
+def board_layer_view(conn, lr, rank=None, stack_size=None):
+    sc = conn.execute("SELECT color FROM scraps WHERE id=?", (lr["scrap_id"],)).fetchone()
+    scc = conn.execute("SELECT bad FROM scrap_cells WHERE scrap_id=? AND r=? AND c=?",
+                       (lr["scrap_id"], lr["base_r"], lr["base_c"])).fetchone()
+    recipient = None
+    if lr["kit_id"] is not None:
+        kr = conn.execute("SELECT recipient FROM kits WHERE id=?", (lr["kit_id"],)).fetchone()
+        recipient = kr["recipient"] if kr else None
+    if rank is None or stack_size is None:
+        rows = conn.execute(
+            "SELECT id FROM board_layers WHERE board_id=? AND r=? AND c=? ORDER BY pos,id",
+            (lr["board_id"], lr["r"], lr["c"])).fetchall()
+        ids = [r["id"] for r in rows]
+        rank = ids.index(lr["id"]) + 1 if lr["id"] in ids else lr["pos"] + 1
+        stack_size = len(ids)
+    return {"layer_id": lr["id"], "pos": lr["pos"],
+            "from_bottom": rank, "from_top": stack_size - rank + 1,
+            "board_id": lr["board_id"], "cell": [lr["r"], lr["c"]],
+            "scrap_id": lr["scrap_id"], "scrap_color": sc["color"] if sc else None,
+            "base_cell": [lr["base_r"], lr["base_c"]],
+            "bad": bool(scc and scc["bad"]),
+            "kit_id": lr["kit_id"], "kit_recipient": recipient, "piece_ord": lr["piece_ord"],
+            "placement_id": lr["placement_id"], "paste_id": lr["paste_id"],
+            "last_move_id": lr["move_id"],
+            "trail": json.loads(lr["trail_json"] or "[]")}
+
+
+def board_grid_view(conn, b, cells_map):
+    W, H = b["width"], b["height"]
+    bad_pairs = {(row["scrap_id"], row["base_r"], row["base_c"])
+                 for row in conn.execute("SELECT scrap_id,base_r,base_c FROM board_layers")}
+    bad_scrap_cells = {(r["scrap_id"], r["r"], r["c"])
+                       for r in conn.execute("SELECT scrap_id,r,c FROM scrap_cells WHERE bad=1")}
+    bad_keys = bad_pairs & bad_scrap_cells
+    lines = []
+    for r in range(H):
+        line = []
+        for c in range(W):
+            rows = cells_map.get((r, c))
+            if not rows:
+                line.append("·")
+                continue
+            if any((lr["scrap_id"], lr["base_r"], lr["base_c"]) in bad_keys for lr in rows):
+                line.append("!")
+            else:
+                n = len(rows)
+                line.append(str(n) if n <= 9 else "#")
+        lines.append("".join(line))
+    return lines
+
+
+def board_json(conn, bid, with_events=True):
+    b = conn.execute("SELECT * FROM boards WHERE id=?", (bid,)).fetchone()
+    if not b:
+        return None
+    layer_rows = conn.execute(
+        "SELECT * FROM board_layers WHERE board_id=? ORDER BY r,c,pos,id", (bid,)).fetchall()
+    cells_map = {}
+    for lr in layer_rows:
+        cells_map.setdefault((lr["r"], lr["c"]), []).append(lr)
+    cell_views, bad_layers = [], 0
+    damage_hits = []
+    for (r, c), rows in sorted(cells_map.items()):
+        rows.sort(key=lambda x: (x["pos"], x["id"]))
+        n = len(rows)
+        layers = []
+        for i, lr in enumerate(rows):
+            v = board_layer_view(conn, lr, rank=i + 1, stack_size=n)
+            layers.append(v)
+            if v["bad"]:
+                bad_layers += 1
+                damage_hits.append({"cell": [r, c], "layer_id": lr["id"],
+                                    "scrap_id": lr["scrap_id"], "base_cell": [lr["base_r"], lr["base_c"]],
+                                    "kit_id": lr["kit_id"], "piece_ord": lr["piece_ord"],
+                                    "from_bottom": i + 1, "from_top": n - i})
+        cell_views.append({"r": r, "c": c, "stack_height": n, "layers": layers})
+    occupied = len(cells_map)
+    can_hang = occupied > 0 and bad_layers == 0
+    blockers = []
+    if occupied == 0:
+        blockers.append({"code": "EMPTY", "message": "空板没有任何纸层，不能挂展"})
+    if bad_layers:
+        blockers.append({"code": "DAMAGED_LAYERS",
+                         "message": f"全板 {bad_layers} 个纸层对应的原余料基准格已报污损（含被盖住的层）",
+                         "layers": damage_hits})
+    obj = {"id": b["id"], "code": b["code"], "name": b["name"],
+           "width": b["width"], "height": b["height"],
+           "status": b["status"], "status_zh": BOARD_STATUS_ZH.get(b["status"], b["status"]),
+           "created_at": b["created_at"], "hang_at": b["hang_at"], "withdraw_at": b["withdraw_at"],
+           "counts": {"occupied_cells": occupied, "layers": len(layer_rows),
+                      "bad_layers": bad_layers},
+           "can_hang": can_hang, "hang_blockers": blockers,
+           "grid_view": board_grid_view(conn, b, cells_map),
+           "cells": cell_views}
+    if with_events:
+        obj["events"] = [{"id": r["id"], "type": r["type"],
+                          "payload": json.loads(r["payload"] or "{}"), "at": r["created_at"]}
+                         for r in conn.execute(
+                             "SELECT id,type,payload,created_at FROM board_events WHERE board_id=? ORDER BY id",
+                             (bid,))]
+    return obj
+
+
+def act_create_board(body):
+    code = body.get("code", body.get("number", body.get("board_code")))
+    if code is not None:
+        code = str(code).strip()
+        if not code or len(code) > 20:
+            raise ApiError(400, "展板编号 code/number 必须是 1~20 字非空字符串（或省略自动编号）")
+    name = str(body.get("name", "") or "").strip()[:40]
+    W, H = body.get("width"), body.get("height")
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (W, H)) or \
+            not (1 <= W <= BOARD_MAX_SIDE and 1 <= H <= BOARD_MAX_SIDE):
+        raise ApiError(400, f"展板 width/height 必须是 1~{BOARD_MAX_SIDE} 的整数格面")
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if code and conn.execute("SELECT 1 FROM boards WHERE code=?", (code,)).fetchone():
+                raise ApiError(409, f"展板编号「{code}」已存在")
+            cur = conn.execute(
+                "INSERT INTO boards(code,name,width,height,status,created_at) VALUES(?,?,?,?,?,?)",
+                (code, name, W, H, BOARD_IDLE, time.time()))
+            bid = cur.lastrowid
+            if not code:
+                code = f"板#{bid}"
+                conn.execute("UPDATE boards SET code=? WHERE id=?", (code, bid))
+            add_board_event(conn, bid, "BOARD_CREATED",
+                            {"code": code, "name": name, "width": W, "height": H})
+            opseq = record_op(conn, "BOARD_CREATED", bid, body.get("request_id"),
+                              {"code": code, "width": W, "height": H})
+            conn.commit()
+            return 201, {"idempotent": False, "op_seq": opseq, "board": board_json(conn, bid)}
+        except ApiError:
+            conn.rollback()
+            raise
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            raise ApiError(409, "展板编号唯一约束冲突")
+        finally:
+            conn.close()
+
+
+def act_list_boards():
+    with LOCK:
+        conn = db()
+        try:
+            ids = [r["id"] for r in conn.execute("SELECT id FROM boards ORDER BY id")]
+            boards = [board_json(conn, i) for i in ids]
+            return 200, {"boards": boards,
+                         "hangable_ids": [b["id"] for b in boards if b["can_hang"]]}
+        finally:
+            conn.close()
+
+
+def act_get_board(bid):
+    with LOCK:
+        conn = db()
+        try:
+            obj = board_json(conn, bid)
+            if not obj:
+                raise ApiError(404, "展板不存在")
+            return 200, obj
+        finally:
+            conn.close()
+
+
+def require_board_mutable(b, action):
+    if b["status"] == BOARD_HANGING:
+        raise ApiError(409, f"展板「{b['code']}」正在挂展中，纸层冻结，不能{action}；请先撤展")
+    if b["status"] == BOARD_PENDING:
+        raise ApiError(409, f"展板「{b['code']}」因补登污损处于待撤展，"
+                            f"请先调用 POST /boards/{b['id']}/withdraw 确认撤回，再办理{action}")
+
+
+def act_hang_board(bid, body):
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            b = conn.execute("SELECT * FROM boards WHERE id=?", (bid,)).fetchone()
+            if not b:
+                raise ApiError(404, "展板不存在")
+            if b["status"] == BOARD_HANGING:
+                conn.commit()  # 挂展状态幂等
+                return 200, {"idempotent": True, "board": board_json(conn, bid)}
+            if b["status"] == BOARD_PENDING:
+                raise ApiError(409, "该板处于待撤展状态，请先确认撤回（或先移走受污损材料后再申请挂展）")
+            bj = board_json(conn, bid)
+            if not bj["can_hang"]:
+                msg = "；".join(x["message"] for x in bj["hang_blockers"])
+                raise ApiError(409, f"不能挂展：{msg}")
+            now = time.time()
+            conn.execute("UPDATE boards SET status=?, hang_at=? WHERE id=?",
+                        (BOARD_HANGING, now, bid))
+            add_board_event(conn, bid, "BOARD_HUNG",
+                            {"counts": bj["counts"], "request_id": body.get("request_id")})
+            opseq = record_op(conn, "BOARD_HUNG", bid, body.get("request_id"),
+                              {"counts": bj["counts"]})
+            conn.commit()
+            return 200, {"idempotent": False, "op_seq": opseq, "board": board_json(conn, bid)}
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def act_withdraw_board(bid, body):
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            b = conn.execute("SELECT * FROM boards WHERE id=?", (bid,)).fetchone()
+            if not b:
+                raise ApiError(404, "展板不存在")
+            if b["status"] == BOARD_IDLE:
+                conn.commit()
+                return 200, {"idempotent": True, "previous_status": BOARD_IDLE,
+                             "board": board_json(conn, bid)}
+            previous = b["status"]
+            kind = "BOARD_CONFIRM_WITHDRAW" if previous == BOARD_PENDING else "BOARD_WITHDRAW"
+            now = time.time()
+            conn.execute("UPDATE boards SET status=?, withdraw_at=? WHERE id=?",
+                        (BOARD_IDLE, now, bid))
+            add_board_event(conn, bid, kind, {"previous_status": previous,
+                                              "request_id": body.get("request_id")})
+            opseq = record_op(conn, kind, bid, body.get("request_id"),
+                              {"previous_status": previous})
+            conn.commit()
+            return 200, {"idempotent": False, "op_seq": opseq, "previous_status": previous,
+                         "board": board_json(conn, bid)}
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def _validate_rotation(body):
+    deg = body.get("rotation", 0)
+    if not isinstance(deg, int) or isinstance(deg, bool) or deg not in PIECE_ROTATIONS:
+        raise ApiError(400, "rotation 只能取顺时针直角角度 0/90/180/270")
+    return deg
+
+
+def _next_pos(conn, bid, r, c):
+    row = conn.execute(
+        "SELECT COALESCE(MAX(pos),-1)+1 AS p FROM board_layers WHERE board_id=? AND r=? AND c=?",
+        (bid, r, c)).fetchone()
+    return row["p"]
+
+
+def act_paste_piece(bid, body):
+    req = body.get("request_id")
+    if req is not None and not isinstance(req, str):
+        raise ApiError(400, "request_id 必须是字符串")
+    deg = _validate_rotation(body)
+    pr, pc = parse_board_position(body)
+    kit_id, pord = body.get("kit_id"), body.get("piece_ord")
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (kit_id, pord)) \
+            or pord < 0:
+        raise ApiError(400, "必须提供整数 kit_id 与非负整数 piece_ord（已发放套料单与片序号）")
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if req:
+                hit = idem_lookup(conn, f"board-paste:{req}")
+                if hit:
+                    return hit
+            b = conn.execute("SELECT * FROM boards WHERE id=?", (bid,)).fetchone()
+            if not b:
+                raise ApiError(404, "展板不存在")
+            require_board_mutable(b, "贴入新材料")
+            kit = conn.execute("SELECT * FROM kits WHERE id=?", (kit_id,)).fetchone()
+            if not kit:
+                raise ApiError(404, f"套料单#{kit_id} 不存在")
+            kp = conn.execute("SELECT * FROM kit_pieces WHERE kit_id=? AND ord=?",
+                              (kit_id, pord)).fetchone()
+            if not kp:
+                raise ApiError(404, f"套料单#{kit_id} 没有第 {pord} 片")
+            dup = conn.execute("SELECT id FROM board_pastes WHERE kit_id=? AND piece_ord=?",
+                              (kit_id, pord)).fetchone()
+            if dup:
+                raise ApiError(409, f"套料单#{kit_id} 第{pord}片已首次贴入"
+                                    f"（贴入凭证#{dup['id']}）；一片只能首次贴入一次，"
+                                    f"后续移位请用移贴 /boards/{bid}/move")
+            if kp["status"] != "PICKED":
+                raise ApiError(409, f"第{pord}片当前状态为 {kp['status']}，"
+                                    "不是发放时实际交付的纸片（须先实取并发放）")
+            if not kit["distributed_at"]:
+                raise ApiError(409, f"套料单#{kit_id} 尚未发放，不能把其中的片贴入展板")
+            p = conn.execute("SELECT * FROM placements WHERE id=?",
+                             (kp["current_placement_id"],)).fetchone()
+            if not p or p["state"] != "PICKED":
+                raise ApiError(409, "该片没有已实取交付的落点记录，不能贴入")
+            base_cells = [tuple(c) for c in json.loads(p["cells_json"])]
+            bad = []
+            for r, c in base_cells:
+                row = conn.execute(
+                    "SELECT bad FROM scrap_cells WHERE scrap_id=? AND r=? AND c=?",
+                    (p["scrap_id"], r, c)).fetchone()
+                if row and row["bad"]:
+                    bad.append([r, c])
+            if bad:
+                raise ApiError(409, f"第{pord}片含有已报污损的原余料基准格 {bad}，"
+                                    "不能贴入已经报坏的片；请先移走/隔离或走补配")
+            mapping_geom = map_shape_to_board(base_cells, deg, pr, pc)
+            W, H = b["width"], b["height"]
+            oob = [bc for _base, bc in mapping_geom
+                   if not (0 <= bc[0] < H and 0 <= bc[1] < W)]
+            if oob:
+                raise ApiError(409, f"旋转{deg}°后格形外接框左上角=({pr},{pc}) 越界，"
+                                     f"越界板格 {sorted(oob)}；整次贴入拒绝")
+            now = time.time()
+            pid = conn.execute(
+                "INSERT INTO board_pastes(board_id,kit_id,piece_ord,placement_id,scrap_id,"
+                "rotation,pos_r,pos_c,mapping_json,request_id,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (bid, kit_id, pord, p["id"], p["scrap_id"], deg, pr, pc, "[]", req, now)
+            ).lastrowid
+            mapping_out = []
+            for base_cell, board_cell in mapping_geom:
+                br, bc = board_cell
+                pos = _next_pos(conn, bid, br, bc)
+                lid = conn.execute(
+                    "INSERT INTO board_layers(board_id,r,c,pos,kit_id,piece_ord,placement_id,"
+                    "scrap_id,base_r,base_c,paste_id,move_id,trail_json,created_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'[]',?)",
+                    (bid, br, bc, pos, kit_id, pord, p["id"], p["scrap_id"],
+                     base_cell[0], base_cell[1], pid, None, now)).lastrowid
+                mapping_out.append({"scrap_id": p["scrap_id"], "base_cell": list(base_cell),
+                                    "board_cell": list(board_cell), "layer_id": lid})
+            conn.execute("UPDATE board_pastes SET mapping_json=? WHERE id=?",
+                         (json.dumps(mapping_out, ensure_ascii=False), pid))
+            add_board_event(conn, bid, "BOARD_PASTED",
+                           {"paste_id": pid, "kit_id": kit_id, "piece_ord": pord,
+                            "scrap_id": p["scrap_id"], "rotation": deg,
+                            "position": [pr, pc], "mapping": mapping_out})
+            opseq = record_op(conn, "BOARD_PASTED", pid, req,
+                              {"board_id": bid, "kit_id": kit_id, "piece_ord": pord,
+                               "scrap_id": p["scrap_id"], "rotation": deg,
+                               "position": [pr, pc], "layers": len(mapping_out)})
+            receipt = {"paste_id": pid, "kit_id": kit_id, "piece_ord": pord,
+                       "scrap_id": p["scrap_id"], "placement_id": p["id"],
+                       "rotation": deg, "position": [pr, pc], "mapping": mapping_out}
+            obj = {"idempotent": False, "op_seq": opseq, "paste_id": pid,
+                   "receipt": receipt, "board": board_json(conn, bid)}
+            if req:
+                idem_store(conn, f"board-paste:{req}", 201, obj)
+            conn.commit()
+            return 201, obj
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def act_move_layers(source_id, body):
+    req = body.get("request_id")
+    if req is not None and not isinstance(req, str):
+        raise ApiError(400, "request_id 必须是字符串")
+    target_id = body.get("target_board_id", body.get("target_board"))
+    if not isinstance(target_id, int) or isinstance(target_id, bool):
+        raise ApiError(400, "必须提供整数 target_board_id（另一块展板）")
+    if target_id == source_id:
+        raise ApiError(400, "一次移贴必须指定两块不同的板")
+    raw_cells = body.get("cells")
+    if not isinstance(raw_cells, list) or not raw_cells:
+        raise ApiError(400, "必须提供来源板上一组共边相连的格 cells=[[r,c],...]")
+    group = []
+    seen = set()
+    for rc in raw_cells:
+        if not isinstance(rc, (list, tuple)) or len(rc) != 2 or \
+                not all(isinstance(v, int) and not isinstance(v, bool) for v in rc):
+            raise ApiError(400, f"来源格坐标必须是整数 [r,c]：{rc!r}")
+        cell = (rc[0], rc[1])
+        if cell in seen:
+            raise ApiError(400, f"来源格重复: {list(cell)}")
+        seen.add(cell)
+        group.append(cell)
+    peel = parse_peel_spec(body, group)
+    deg = _validate_rotation(body)
+    pr, pc = parse_board_position(body)
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if req:
+                hit = idem_lookup(conn, f"board-move:{req}")
+                if hit:
+                    return hit
+            src = conn.execute("SELECT * FROM boards WHERE id=?", (source_id,)).fetchone()
+            dst = conn.execute("SELECT * FROM boards WHERE id=?", (target_id,)).fetchone()
+            if not src:
+                raise ApiError(404, f"来源展板#{source_id} 不存在")
+            if not dst:
+                raise ApiError(404, f"目标展板#{target_id} 不存在")
+            if src["id"] == dst["id"]:
+                raise ApiError(400, "来源板与目标板必须不同")
+            require_board_mutable(src, "移贴（作为来源板）")
+            require_board_mutable(dst, "移贴（作为目标板）")
+            SW, SH = src["width"], src["height"]
+            for g in group:
+                if not (0 <= g[0] < SH and 0 <= g[1] < SW):
+                    raise ApiError(409, f"来源格 {list(g)} 超出展板「{src['code']}」{SH}×{SW} 格面")
+            if len(components(set(group), SW, SH)) != 1:
+                raise ApiError(409, "来源格组必须 4-共边相连（不能是多块不相连的格）")
+            geom = map_shape_to_board(group, deg, pr, pc)
+            dmap = dict(geom)
+            TW, TH = dst["width"], dst["height"]
+            oob = [list(dmap[g]) for g in group
+                   if not (0 <= dmap[g][0] < TH and 0 <= dmap[g][1] < TW)]
+            if oob:
+                raise ApiError(409, f"旋转{deg}°后目标位置({pr},{pc}) 越界，越界目标格 {sorted(oob)}；"
+                                    "整次移贴拒绝，不留下半次移贴")
+            # 先完整取证与规划：任一格取不到指定层则整次拒绝（此时尚未写任何数据）
+            plan = []  # (src_cell, dst_cell, k, peeled_rows bottom→top)
+            for g in group:
+                stack = conn.execute(
+                    "SELECT * FROM board_layers WHERE board_id=? AND r=? AND c=? ORDER BY pos,id",
+                    (source_id, g[0], g[1])).fetchall()
+                k = peel[g]
+                if k > len(stack):
+                    raise ApiError(409, f"来源格 {list(g)} 从最上层连续只有 {len(stack)} 层，"
+                                        f"指定揭取 {k} 层，取不到指定层；整次移贴拒绝")
+                peeled = list(stack[len(stack) - k:])  # 顶层 k 层；切片保持原底→顶顺序
+                plan.append((g, dmap[g], k, peeled))
+            now = time.time()
+            mid = conn.execute(
+                "INSERT INTO board_moves(source_board_id,target_board_id,rotation,pos_r,pos_c,"
+                "group_json,peel_json,mapping_json,request_id,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (source_id, target_id, deg, pr, pc,
+                 json.dumps([list(g) for g in group]),
+                 json.dumps({f"{g[0]},{g[1]}": peel[g] for g in group}, ensure_ascii=False),
+                 "[]", req, now)).lastrowid
+            mapping_out = []
+            moved_ids = []
+            for g, d, k, peeled in plan:
+                base_pos = conn.execute(
+                    "SELECT COALESCE(MAX(pos),-1) AS p FROM board_layers "
+                    "WHERE board_id=? AND r=? AND c=?", (target_id, d[0], d[1])).fetchone()["p"]
+                ids_here = []
+                for i, lr in enumerate(peeled):  # 保持原有上下顺序：原下层先落、原上层后落
+                    new_pos = base_pos + 1 + i
+                    trail = json.loads(lr["trail_json"] or "[]")
+                    trail.append({"move_id": mid, "at": now,
+                                  "from_board_id": source_id, "from_cell": [g[0], g[1]],
+                                  "to_board_id": target_id, "to_cell": [d[0], d[1]]})
+                    conn.execute(
+                        "UPDATE board_layers SET board_id=?,r=?,c=?,pos=?,move_id=?,trail_json=? "
+                        "WHERE id=?",
+                        (target_id, d[0], d[1], new_pos, mid,
+                         json.dumps(trail, ensure_ascii=False), lr["id"]))
+                    ids_here.append(lr["id"])
+                    moved_ids.append(lr["id"])
+                mapping_out.append({"src_cell": [g[0], g[1]], "dst_cell": [d[0], d[1]],
+                                    "peel": k, "layer_ids": ids_here})
+            conn.execute("UPDATE board_moves SET mapping_json=? WHERE id=?",
+                         (json.dumps(mapping_out, ensure_ascii=False), mid))
+            add_board_event(conn, source_id, "BOARD_MOVE_OUT",
+                            {"move_id": mid, "target_board_id": target_id, "rotation": deg,
+                             "position": [pr, pc], "mapping": mapping_out})
+            add_board_event(conn, target_id, "BOARD_MOVE_IN",
+                            {"move_id": mid, "source_board_id": source_id, "rotation": deg,
+                             "position": [pr, pc], "mapping": mapping_out})
+            opseq = record_op(conn, "BOARD_MOVED", mid, req,
+                              {"source_board_id": source_id, "target_board_id": target_id,
+                               "rotation": deg, "position": [pr, pc],
+                               "group": [list(g) for g in group],
+                               "peel": {f"{g[0]},{g[1]}": peel[g] for g in group},
+                               "mapping": mapping_out, "moved_layer_ids": moved_ids})
+            receipt = {"move_id": mid, "source_board_id": source_id,
+                       "target_board_id": target_id, "rotation": deg, "position": [pr, pc],
+                       "group": [list(g) for g in group],
+                       "peel": {f"{g[0]},{g[1]}": peel[g] for g in group},
+                       "mapping": mapping_out, "moved_layer_ids": moved_ids}
+            obj = {"idempotent": False, "op_seq": opseq, "move_id": mid, "receipt": receipt,
+                   "source_board": board_json(conn, source_id),
+                   "target_board": board_json(conn, target_id)}
+            if req:
+                idem_store(conn, f"board-move:{req}", 201, obj)
+            conn.commit()
+            return 201, obj
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def scan_board_damage(conn, scrap_id, coord_set, damage_id, req):
+    """报坏格若已贴在某板任一层（哪怕被盖住）：逐板逐层标明当前板格与层位；
+    挂展中的受影响板在同一事务内转为待撤展。返回 board_impacts。"""
+    impacts = []
+    by_board = {}
+    for r, c in sorted(coord_set):
+        for lr in conn.execute(
+                "SELECT * FROM board_layers WHERE scrap_id=? AND base_r=? AND base_c=? ORDER BY id",
+                (scrap_id, r, c)):
+            by_board.setdefault(lr["board_id"], []).append((lr, (r, c)))
+    for bid in sorted(by_board):
+        b = conn.execute("SELECT * FROM boards WHERE id=?", (bid,)).fetchone()
+        before = b["status"]
+        hits = []
+        for lr, base_cell in by_board[bid]:
+            stack = conn.execute(
+                "SELECT id FROM board_layers WHERE board_id=? AND r=? AND c=? ORDER BY pos,id",
+                (bid, lr["r"], lr["c"])).fetchall()
+            ids = [x["id"] for x in stack]
+            rank = ids.index(lr["id"]) + 1 if lr["id"] in ids else lr["pos"] + 1
+            hits.append({"layer_id": lr["id"], "cell": [lr["r"], lr["c"]],
+                         "pos_from_bottom": rank, "stack_height": len(ids),
+                         "scrap_id": scrap_id, "base_cell": list(base_cell),
+                         "kit_id": lr["kit_id"], "piece_ord": lr["piece_ord"],
+                         "paste_id": lr["paste_id"], "last_move_id": lr["move_id"]})
+        after = before
+        auto = False
+        if before == BOARD_HANGING:
+            conn.execute("UPDATE boards SET status=? WHERE id=?", (BOARD_PENDING, bid))
+            after = BOARD_PENDING
+            auto = True
+            add_board_event(conn, bid, "BOARD_AUTO_WITHDRAW_DAMAGE",
+                            {"damage_id": damage_id, "scrap_id": scrap_id,
+                             "cells": [list(x) for x in coord_set], "hits": hits})
+            record_op(conn, "BOARD_AUTO_WITHDRAW", bid, req,
+                      {"damage_id": damage_id, "scrap_id": scrap_id,
+                       "cells": [list(x) for x in coord_set], "hits": hits})
+        impacts.append({"board_id": bid, "code": b["code"], "name": b["name"],
+                        "status_before": before, "status_after": after,
+                        "auto_withdrawn": auto, "hits": hits})
+    return impacts
 
 
 # ---------------------------------------------------------------- HTTP 层
@@ -1820,6 +2529,13 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/ops":
                     code, obj = act_list_ops()
                     return send_json(self, code, obj)
+                if path == "/boards":
+                    code, obj = act_list_boards()
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/boards/(\d+)", path)
+                if m:
+                    code, obj = act_get_board(int(m.group(1)))
+                    return send_json(self, code, obj)
             else:
                 body = self._body()
                 if path == "/papers":
@@ -1863,6 +2579,25 @@ class Handler(BaseHTTPRequestHandler):
                 if m:
                     code, obj = act_recall_kit(int(m.group(1)), body)
                     return send_json(self, code, obj)
+                if path == "/boards":
+                    code, obj = act_create_board(body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/boards/(\d+)/hang", path)
+                if m:
+                    code, obj = act_hang_board(int(m.group(1)), body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/boards/(\d+)/withdraw", path)
+                if m:
+                    code, obj = act_withdraw_board(int(m.group(1)), body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/boards/(\d+)/paste", path)
+                if m:
+                    code, obj = act_paste_piece(int(m.group(1)), body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/boards/(\d+)/move", path)
+                if m:
+                    code, obj = act_move_layers(int(m.group(1)), body)
+                    return send_json(self, code, obj)
             raise ApiError(404, "未知路由")
         except ApiError as e:
             send_json(self, e.code, {"error": e.msg})
@@ -1895,6 +2630,9 @@ def main():
           "POST /scraps/{id}/damage | POST /kits | GET /kits | GET /kits/{id} | "
           "POST /kits/{id}/pieces/{ord}/pick | POST /kits/{id}/distribute | "
           "POST /kits/{id}/replenish | POST /kits/{id}/recall | GET /ops")
+    print("展板叠贴: POST /boards | GET /boards | GET /boards/{id} | "
+          "POST /boards/{id}/paste | POST /boards/{id}/move | "
+          "POST /boards/{id}/hang | POST /boards/{id}/withdraw")
     srv.serve_forever()
 
 
