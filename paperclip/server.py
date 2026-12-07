@@ -728,6 +728,117 @@ CREATE INDEX IF NOT EXISTS idx_board_layers_scrap ON board_layers(scrap_id,base_
 CREATE TABLE IF NOT EXISTS board_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   board_id INT, type TEXT, payload TEXT, created_at REAL);
+
+-- ===== 巡展交接子系统（巡展单 / 运单 / 两端补传扫描 / 逐板认定与占用） =====
+-- 地点台账：CLASSROOM=纸艺教室（固定起点/终点），其余为校外场馆（code 唯一）
+CREATE TABLE IF NOT EXISTS tour_locations(
+  code TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'VENUE',   -- CLASSROOM / VENUE
+  created_at REAL);
+-- 巡展单：创建后始终为 OPEN（办理中）；板的逐板终点由运单确认事实表达
+CREATE TABLE IF NOT EXISTS tours(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT UNIQUE,                    -- 可选编号（如 T1-2026秋），省略自动 巡展单#id
+  name TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'OPEN',
+  note TEXT DEFAULT '',
+  request_id TEXT,
+  created_at REAL);
+-- 巡展单名单：一份单可同时含两类板
+  -- role=CLASSROOM 教室起运板（开单即占用，起点=CLASSROOM，start_effective=1）
+  -- role=RELAY   在外接棒板（指定 from_tour_id 当前巡展单 + relay_venue 约定接棒场馆；
+  --               起点待旧单接棒运单确认后才生效）
+  -- state: ACTIVE(在本单路径上) / WAITING_RELAY(接棒等待中) / RETURNED(本单回校终点)
+  --        / HANDED_RELAY(本单接棒终点，已进入下一单) / WITHDRAWN(无扫描撤出) / CANCELLED(预订被回校关闭)
+CREATE TABLE IF NOT EXISTS tour_boards(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tour_id INTEGER NOT NULL,
+  board_id INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  ord INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'ACTIVE',
+  from_tour_id INTEGER,                -- RELAY：指定的当前巡展单
+  relay_venue TEXT,                    -- RELAY：约定接棒场馆 code（接棒运单目的地须一致）
+  start_effective INT NOT NULL DEFAULT 0,
+  start_source_wb_id INTEGER,          -- 使接棒起点生效的已确认接棒运单
+  created_at REAL,
+  UNIQUE(tour_id, board_id));
+CREATE INDEX IF NOT EXISTS idx_tour_boards_board ON tour_boards(board_id);
+-- 运单（运输段/同馆交接段）：seq=单内登记先后，是同前序备选同时就绪时的裁决次序
+-- kind=NORMAL（发出/接收须不同）/ RELAY（须指定 next_tour_id，目的地=约定接棒场馆，可同地点）
+CREATE TABLE IF NOT EXISTS tour_waybills(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tour_id INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  code TEXT DEFAULT '',
+  from_loc TEXT NOT NULL,
+  to_loc TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'NORMAL',
+  next_tour_id INTEGER,
+  note TEXT DEFAULT '',
+  request_id TEXT,
+  created_at REAL,
+  UNIQUE(tour_id, seq));
+CREATE INDEX IF NOT EXISTS idx_tour_wb_tour ON tour_waybills(tour_id);
+-- 运单计划板 + 每板直接前序（pred_type=START 引用本板本单起点；WAYBILL 引用本单已登记运单）
+-- confirm_state: PENDING / CONFIRMED（两端扫到且前序就绪，逐板认定）/ BLOCKED（支路失去前序等）
+CREATE TABLE IF NOT EXISTS tour_waybill_boards(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  waybill_id INTEGER NOT NULL,
+  tour_id INTEGER NOT NULL,
+  board_id INTEGER NOT NULL,
+  ord INTEGER NOT NULL DEFAULT 0,
+  pred_type TEXT NOT NULL,            -- START / WAYBILL
+  pred_waybill_id INTEGER,
+  confirm_state TEXT NOT NULL DEFAULT 'PENDING',
+  confirmed_at REAL,
+  confirm_op_seq INTEGER,
+  confirmed_msg_ids TEXT DEFAULT '[]',
+  block_reason TEXT,
+  block_detail TEXT DEFAULT '{}',
+  UNIQUE(waybill_id, board_id));
+CREATE INDEX IF NOT EXISTS idx_tour_wbb_board ON tour_waybill_boards(board_id, confirm_state);
+CREATE INDEX IF NOT EXISTS idx_tour_wbb_tour_board ON tour_waybill_boards(tour_id, board_id);
+-- 扫描消息：msg_id 在巡展内唯一；同号同运单/同端/同板集合重送返回原回执，改内容 409
+CREATE TABLE IF NOT EXISTS tour_scan_messages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tour_id INTEGER NOT NULL,
+  msg_id TEXT NOT NULL,
+  waybill_id INTEGER NOT NULL,
+  end_side TEXT NOT NULL,             -- FROM(发出端) / TO(接收端)
+  board_ids_json TEXT NOT NULL,
+  board_count INTEGER NOT NULL DEFAULT 0,
+  request_id TEXT,
+  receipt_code INTEGER,
+  receipt_json TEXT,
+  created_at REAL,
+  UNIQUE(tour_id, msg_id));
+-- 逐板扫描命中（一条消息拆成多行；同一运单同端同板可由多条消息分次补扫）
+CREATE TABLE IF NOT EXISTS tour_scan_hits(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id INTEGER NOT NULL,
+  tour_id INTEGER NOT NULL,
+  waybill_id INTEGER NOT NULL,
+  end_side TEXT NOT NULL,
+  board_id INTEGER NOT NULL,
+  created_at REAL,
+  UNIQUE(message_id, board_id));
+CREATE INDEX IF NOT EXISTS idx_tour_hits_lookup ON tour_scan_hits(waybill_id, end_side, board_id);
+-- 板的巡展占用台账：同一板至多一条 ACTIVE（部分唯一索引）；
+-- 教室起运开单即建；接棒确认时 tour_id 顺延到下一单（全程占用）；回校确认置 RELEASED
+CREATE TABLE IF NOT EXISTS tour_occupancies(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  board_id INTEGER NOT NULL,
+  tour_id INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'ACTIVE',  -- ACTIVE / RELEASED
+  reason TEXT DEFAULT '',
+  created_at REAL, released_at REAL);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_tour_occ_active
+  ON tour_occupancies(board_id) WHERE state='ACTIVE';
+CREATE TABLE IF NOT EXISTS tour_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tour_id INTEGER, board_id INTEGER, type TEXT, payload TEXT, created_at REAL);
 """
 
 
@@ -741,6 +852,8 @@ def init_db():
     with LOCK:
         conn = db()
         conn.executescript(SCHEMA)
+        conn.execute("INSERT OR IGNORE INTO tour_locations(code,name,kind,created_at) VALUES(?,?,?,?)",
+                     (TOUR_CLASSROOM, TOUR_CLASSROOM_NAME, LOC_KIND_CLASS, time.time()))
         conn.commit()
         conn.close()
 
@@ -2008,7 +2121,8 @@ def board_json(conn, bid, with_events=True):
                       "bad_layers": bad_layers},
            "can_hang": can_hang, "hang_blockers": blockers,
            "grid_view": board_grid_view(conn, b, cells_map),
-           "cells": cell_views}
+           "cells": cell_views,
+           "tour": board_tour_summary(conn, bid)}
     if with_events:
         obj["events"] = [{"id": r["id"], "type": r["type"],
                           "payload": json.loads(r["payload"] or "{}"), "at": r["created_at"]}
@@ -2098,6 +2212,7 @@ def act_hang_board(bid, body):
             b = conn.execute("SELECT * FROM boards WHERE id=?", (bid,)).fetchone()
             if not b:
                 raise ApiError(404, "展板不存在")
+            require_board_tour_free(conn, bid, "申请挂展")
             if b["status"] == BOARD_HANGING:
                 conn.commit()  # 挂展状态幂等
                 return 200, {"idempotent": True, "board": board_json(conn, bid)}
@@ -2190,6 +2305,7 @@ def act_paste_piece(bid, body):
             if not b:
                 raise ApiError(404, "展板不存在")
             require_board_mutable(b, "贴入新材料")
+            require_board_tour_free(conn, bid, "贴入新纸")
             kit = conn.execute("SELECT * FROM kits WHERE id=?", (kit_id,)).fetchone()
             if not kit:
                 raise ApiError(404, f"套料单#{kit_id} 不存在")
@@ -2319,6 +2435,8 @@ def act_move_layers(source_id, body):
                 raise ApiError(400, "来源板与目标板必须不同")
             require_board_mutable(src, "移贴（作为来源板）")
             require_board_mutable(dst, "移贴（作为目标板）")
+            require_board_tour_free(conn, source_id, "移入/移出纸层（作为来源板）")
+            require_board_tour_free(conn, target_id, "移入/移出纸层（作为目标板）")
             SW, SH = src["width"], src["height"]
             for g in group:
                 if not (0 <= g[0] < SH and 0 <= g[1] < SW):
@@ -2452,6 +2570,1108 @@ def scan_board_damage(conn, scrap_id, coord_set, damage_id, req):
     return impacts
 
 
+# ---------------------------------------------------------------- 巡展交接子系统
+TOUR_CLASSROOM = "CLASSROOM"
+TOUR_CLASSROOM_NAME = "纸艺教室"
+LOC_KIND_CLASS = "CLASSROOM"
+LOC_KIND_VENUE = "VENUE"
+
+T_ROLE_CLASS = "CLASSROOM"        # 教室起运板
+T_ROLE_RELAY = "RELAY"            # 在外接棒板（纳入下一单等待接棒）
+
+M_ACTIVE = "ACTIVE"                # 已在本单路径上（教室板开单即此；接棒起点生效后转此）
+M_WAITING = "WAITING_RELAY"       # 接棒名单已建、接棒运单尚未确认
+M_RETURNED = "RETURNED"           # 本单内回校交接已确认（板在本单终点）
+M_HANDED = "HANDED_RELAY"        # 本单内向下一单接棒已确认（旧单终点）
+M_WITHDRAWN = "WITHDRAWN"         # 教室起运板无任何扫描，单独撤出
+M_CANCELLED = "CANCELLED"         # 预订的后继接棒因回校等被关闭
+
+WB_PENDING = "PENDING"
+WB_CONFIRMED = "CONFIRMED"
+WB_BLOCKED = "BLOCKED"
+
+END_FROM = "FROM"                 # 发出端扫描
+END_TO = "TO"                     # 接收端扫描
+END_ZH = {END_FROM: "发出端", END_TO: "接收端"}
+WB_STATE_ZH = {WB_PENDING: "待认定", WB_CONFIRMED: "已确认交接", WB_BLOCKED: "无法接续"}
+MEMBER_STATE_ZH = {
+    M_ACTIVE: "在本单巡展路径上", M_WAITING: "等待接棒", M_RETURNED: "已回校（本单终点）",
+    M_HANDED: "已接棒下一单（本单终点）", M_WITHDRAWN: "已撤出", M_CANCELLED: "接棒预订已关闭"}
+
+BLOCK_REASONS_ZH = {
+    "ALTERNATIVE_NOT_SELECTED": "同一前序的多个备选同时就绪，按运单登记先后只确认最早一张，"
+                                "本备选未中选；后来就绪的旧备选不能改判",
+    "START_ALREADY_USED": "本板在本单的起点已被更早确认的运单使用，本段引用同一旧起点，无法再接续",
+    "PREDECESSOR_NOT_LATEST": "直接前序之后已有更新的确认交接，本段前序不再是本板最近确认的交接",
+    "PREDECESSOR_BLOCKED": "直接前序支路已失去前序/被阻断，本支路保留原扫描但无法接续",
+    "BOARD_WITHDRAWN": "该教室起运板在没有任何本单扫描时已单独撤出并解除占用",
+    "RESERVATION_CANCELLED": "原预订的接棒因该板已确认回校而关闭，其下游段保留扫描但无法接续",
+    "BOOKING_CANCELLED": "该接棒预订已因回校关闭，未履行的接棒运单不再认定",
+    "MEMBER_CANCELLED": "本板在该单的接棒名单已关闭",
+    "PREDECESSOR_MISSING": "声明的直接前序运单/板段不存在",
+    "MEMBER_MISSING": "该板不在本巡展单名单中",
+}
+
+
+def add_tour_event(conn, tid, bid, etype, payload):
+    conn.execute("INSERT INTO tour_events(tour_id,board_id,type,payload,created_at) VALUES(?,?,?,?,?)",
+                 (tid, bid, etype, json.dumps(payload, ensure_ascii=False), time.time()))
+
+
+def as_int(v, what):
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ApiError(400, f"{what} 必须是整数")
+    return v
+
+
+def resolve_location(conn, loc):
+    """把地点输入（'CLASSROOM'/'教室'/'场馆码' 或 {code,name}）解析为 (code,name,kind) 并登记。"""
+    if isinstance(loc, str):
+        s = loc.strip()
+        if not s:
+            raise ApiError(400, "地点 code/名称不能为空")
+        if s in ("CLASSROOM", "classroom", "教室", "纸艺教室", "学校"):
+            return TOUR_CLASSROOM, TOUR_CLASSROOM_NAME, LOC_KIND_CLASS
+        row = conn.execute("SELECT name,kind FROM tour_locations WHERE code=?", (s,)).fetchone()
+        if row:
+            return s, row["name"], row["kind"]
+        code, name, kind = s, s, LOC_KIND_VENUE
+    elif isinstance(loc, dict):
+        code = loc.get("code", loc.get("id", loc.get("key")))
+        name = loc.get("name", loc.get("label"))
+        if code is None:
+            raise ApiError(400, "地点对象必须包含 code（或直接传地点名字符串）")
+        code = str(code).strip()
+        if not code:
+            raise ApiError(400, "地点 code 不能为空")
+        if code in ("CLASSROOM", "classroom", "教室", "纸艺教室", "学校"):
+            return TOUR_CLASSROOM, TOUR_CLASSROOM_NAME, LOC_KIND_CLASS
+        name = str(name).strip() if name else code
+        kind = loc.get("kind") or LOC_KIND_VENUE
+        if kind not in (LOC_KIND_CLASS, LOC_KIND_VENUE):
+            kind = LOC_KIND_VENUE
+    else:
+        raise ApiError(400, "地点必须是字符串或 {code,name} 对象")
+    conn.execute(
+        "INSERT INTO tour_locations(code,name,kind,created_at) VALUES(?,?,?,?) "
+        "ON CONFLICT(code) DO UPDATE SET name=excluded.name, kind=excluded.kind",
+        (code, name, kind, time.time()))
+    return code, name, kind
+
+
+def location_view(conn, code):
+    r = conn.execute("SELECT code,name,kind FROM tour_locations WHERE code=?", (code,)).fetchone()
+    if r:
+        return {"code": r["code"], "name": r["name"], "kind": r["kind"],
+                "is_classroom": r["kind"] == LOC_KIND_CLASS}
+    return {"code": code, "name": code, "kind": LOC_KIND_VENUE, "is_classroom": False}
+
+
+def active_occupancy(conn, bid):
+    return conn.execute(
+        "SELECT * FROM tour_occupancies WHERE board_id=? AND state='ACTIVE'", (bid,)).fetchone()
+
+
+def tour_member(conn, tid, bid):
+    return conn.execute("SELECT * FROM tour_boards WHERE tour_id=? AND board_id=?",
+                        (tid, bid)).fetchone()
+
+
+def require_board_tour_free(conn, bid, action):
+    """巡展占用期间禁止经既有接口贴新纸/移层/挂展（污损等其他规则不受影响）。"""
+    occ = active_occupancy(conn, bid)
+    if occ:
+        t = conn.execute("SELECT code,name FROM tours WHERE id=?", (occ["tour_id"],)).fetchone()
+        label = (t["code"] or t["name"]) if t else f"巡展单#{occ['tour_id']}"
+        raise ApiError(409, f"展板正在巡展交接中（占用自巡展单「{label}」，"
+                            f"当前办理单#{occ['tour_id']}），占用未解除，不能{action}；"
+                            f"请先完成回校确认或按规则撤出")
+
+
+def parse_end_side(v):
+    s = str(v if v is not None else "").strip().upper()
+    if s in (END_FROM, "ORIGIN", "OUT", "SEND", "DEPART", "发出", "发出端", "起点"):
+        return END_FROM
+    if s in (END_TO, "DEST", "DESTINATION", "IN", "RECEIVE", "ARRIVE", "接收", "接收端", "终点"):
+        return END_TO
+    raise ApiError(400, "扫描端 end 必须是 FROM（发出端）或 TO（接收端）")
+
+
+def parse_pred_spec(p):
+    """规范化每板直接前序：{'type':'START'} 或 {'type':'WAYBILL','waybill_id':N}。"""
+    if p is None:
+        return None
+    if not isinstance(p, dict):
+        raise ApiError(400, "前序 pred 必须是 {type:'START'} 或 {type:'WAYBILL',waybill_id:N}")
+    raw = str(p.get("type", p.get("ref_type", ""))).strip().upper()
+    if raw in ("START", "START_POINT", "ANCHOR", "CLASSROOM", "RELAY_START", "起点"):
+        return {"type": "START"}
+    if raw in ("WAYBILL", "SEGMENT", "LEG", "TRANSPORT", "运单", "运输段"):
+        wid = p.get("waybill_id", p.get("wb_id", p.get("id")))
+        return {"type": "WAYBILL", "waybill_id": as_int(wid, "前序运单 waybill_id")}
+    raise ApiError(400, f"无法识别的前序类型 {p.get('type')!r}：只支持 START / WAYBILL")
+
+
+def pred_ref_dict(wbb):
+    if wbb["pred_type"] == "START":
+        return {"type": "START"}
+    return {"type": "WAYBILL", "waybill_id": wbb["pred_waybill_id"]}
+
+
+def board_confirmed_path(conn, bid):
+    """该板跨所有巡展单的已确认交接链（按全局办理序 confirm_op_seq 排列）。"""
+    rows = conn.execute(
+        "SELECT wb.id AS wbb_id, wb.waybill_id, wb.pred_type, wb.pred_waybill_id, "
+        "wb.confirmed_at, wb.confirm_op_seq, wb.confirmed_msg_ids, "
+        "w.seq AS wseq, w.code AS wcode, w.from_loc, w.to_loc, w.kind, w.next_tour_id, w.tour_id AS wtour "
+        "FROM tour_waybill_boards wb JOIN tour_waybills w ON w.id=wb.waybill_id "
+        "WHERE wb.board_id=? AND wb.confirm_state='CONFIRMED' "
+        "ORDER BY wb.confirm_op_seq ASC, wb.id ASC", (bid,)).fetchall()
+    out = []
+    for r in rows:
+        out.append({
+            "wbb_id": r["wbb_id"], "waybill_id": r["waybill_id"], "tour_id": r["wtour"],
+            "seq": r["wseq"], "code": r["wcode"] or "", "kind": r["kind"],
+            "next_tour_id": r["next_tour_id"],
+            "from": location_view(conn, r["from_loc"]),
+            "to": location_view(conn, r["to_loc"]),
+            "confirmed_at": r["confirmed_at"], "op_seq": r["confirm_op_seq"],
+            "message_ids": json.loads(r["confirmed_msg_ids"] or "[]"),
+            "pred": ({"type": "START"} if r["pred_type"] == "START"
+                     else {"type": "WAYBILL", "waybill_id": r["pred_waybill_id"]})})
+    return out
+
+
+def board_current_custody(conn, bid):
+    """最后确认的保管方：占用中=当前办理单内最近确认段的接收地；
+    本单尚无确认段时取已生效起点（教室/约定接棒场馆）；占用解除=教室。"""
+    occ = active_occupancy(conn, bid)
+    path = board_confirmed_path(conn, bid)
+    last_global = path[-1] if path else None
+    if occ is None:
+        code = TOUR_CLASSROOM
+        if last_global and last_global["to"]["code"] != TOUR_CLASSROOM:
+            code = last_global["to"]["code"]
+        return {"occupied": False, "tour_id": None, "location": location_view(conn, code),
+                "basis": "RELEASED" if path else "NEVER_TOUR", "last": last_global}
+    tid = occ["tour_id"]
+    tb = tour_member(conn, tid, bid)
+    last_here = None
+    for e in path:
+        if e["tour_id"] == tid:
+            last_here = e
+    if last_here is not None:
+        return {"occupied": True, "tour_id": tid, "location": last_here["to"],
+                "basis": "SEGMENT_CONFIRMED", "last": last_here}
+    if tb is not None and tb["role"] == T_ROLE_RELAY:
+        code = tb["relay_venue"] or TOUR_CLASSROOM
+        basis = "RELAY_START_EFFECTIVE" if tb["start_effective"] else "RELAY_START_WAITING"
+    else:
+        code, basis = TOUR_CLASSROOM, "CLASSROOM_START"
+    return {"occupied": True, "tour_id": tid, "location": location_view(conn, code),
+            "basis": basis, "last": last_global}
+
+
+def board_tour_summary(conn, bid):
+    occ = active_occupancy(conn, bid)
+    custody = board_current_custody(conn, bid)
+    pending = conn.execute(
+        "SELECT * FROM tour_boards WHERE board_id=? AND role=? AND state=? ORDER BY id DESC LIMIT 1",
+        (bid, T_ROLE_RELAY, M_WAITING)).fetchone()
+    return {
+        "occupied": occ is not None,
+        "occupancy": ({"id": occ["id"], "tour_id": occ["tour_id"], "state": occ["state"],
+                       "created_at": occ["created_at"], "released_at": occ["released_at"],
+                       "reason": occ["reason"]} if occ else None),
+        "reusable_in_classroom": occ is None,
+        "custodian": custody["location"],
+        "custody_basis": custody["basis"],
+        "current_tour_id": custody["tour_id"],
+        "last_confirmed": custody["last"],
+        "confirmed_path": board_confirmed_path(conn, bid),
+        "pending_relay": ({"tour_id": pending["tour_id"], "from_tour_id": pending["from_tour_id"],
+                           "relay_venue": location_view(conn, pending["relay_venue"]),
+                           "state": pending["state"]} if pending else None)}
+
+
+def wbb_scan_state(conn, wbb):
+    ends = {}
+    for side in (END_FROM, END_TO):
+        rows = conn.execute(
+            "SELECT m.msg_id AS msg_id FROM tour_scan_hits h "
+            "JOIN tour_scan_messages m ON m.id=h.message_id "
+            "WHERE h.waybill_id=? AND h.board_id=? AND h.end_side=? ORDER BY h.id",
+            (wbb["waybill_id"], wbb["board_id"], side)).fetchall()
+        ends[side] = {"scanned": bool(rows), "message_ids": [r["msg_id"] for r in rows]}
+    missing = [s for s in (END_FROM, END_TO) if not ends[s]["scanned"]]
+    return ends, missing
+
+
+def wbb_predicate(conn, wbb):
+    """直接前序是否已是“最近确认的交接”或“已生效、尚未使用的起点”。
+    返回 (ready, code, message, detail)。"""
+    bid = wbb["board_id"]
+    if wbb["pred_type"] == "START":
+        tb = tour_member(conn, wbb["tour_id"], bid)
+        if not tb:
+            return False, "MEMBER_MISSING", "该板不在本巡展单名单中", {}
+        if not tb["start_effective"]:
+            anchor = location_view(conn, tb["relay_venue"] or TOUR_CLASSROOM)
+            return (False, "WAIT_START_EFFECTIVE",
+                    f"本板在本单的起点「{anchor['name']}」尚未随旧单接棒运单确认生效，扫描先保留",
+                    {"relay_venue": tb["relay_venue"], "from_tour_id": tb["from_tour_id"]})
+        winner = conn.execute(
+            "SELECT w.id AS wid, w.seq AS wseq FROM tour_waybill_boards wb "
+            "JOIN tour_waybills w ON w.id=wb.waybill_id "
+            "WHERE wb.tour_id=? AND wb.board_id=? AND wb.pred_type='START' "
+            "AND wb.confirm_state='CONFIRMED' AND wb.id<>? ORDER BY wb.id LIMIT 1",
+            (wbb["tour_id"], bid, wbb["id"])).fetchone()
+        if winner:
+            return (False, "START_USED",
+                    f"本单起点已被运单#{winner['wid']}（登记序{winner['wseq']}）使用，"
+                    f"本段不能再引用同一未使用起点",
+                    {"winner_waybill_id": winner["wid"]})
+        return True, "OK", "", {}
+    p = conn.execute("SELECT * FROM tour_waybill_boards WHERE waybill_id=? AND board_id=?",
+                     (wbb["pred_waybill_id"], bid)).fetchone()
+    if not p:
+        return False, "PREDECESSOR_MISSING", "声明的前序运单不含该板", {}
+    if p["confirm_state"] != WB_CONFIRMED:
+        return (False, "WAIT_PREDECESSOR",
+                f"直接前序运单#{p['waybill_id']} 对该板的交接尚未确认（当前 {p['confirm_state']}），"
+                f"本段扫描保留，待前序确认后自动认定",
+                {"pred_waybill_id": p["waybill_id"], "pred_state": p["confirm_state"]})
+    later = conn.execute(
+        "SELECT wb.id AS wid FROM tour_waybill_boards wb "
+        "WHERE wb.board_id=? AND wb.pred_type='WAYBILL' AND wb.pred_waybill_id=? "
+        "AND wb.confirm_state='CONFIRMED' AND wb.id<>? LIMIT 1",
+        (bid, p["waybill_id"], wbb["id"])).fetchone()
+    if later:
+        return (False, "PREDECESSOR_ADVANCED",
+                f"前序运单#{p['waybill_id']} 之后已有更新的确认交接（板段#{later['wid']}），"
+                f"本前序不是该板最近确认的交接",
+                {"later_wbb_id": later["wid"]})
+    return True, "OK", "", {"pred_wbb_id": p["id"]}
+
+
+def mark_blocked(conn, wbb, reason, detail=None):
+    if wbb["confirm_state"] == WB_CONFIRMED:
+        return
+    conn.execute(
+        "UPDATE tour_waybill_boards SET confirm_state=?, block_reason=?, block_detail=? "
+        "WHERE id=? AND confirm_state<>?",
+        (WB_BLOCKED, reason, json.dumps(detail or {}, ensure_ascii=False), wbb["id"], WB_CONFIRMED))
+
+
+def apply_terminal_effects(conn, bid, w, wbb, report):
+    """一段对板 B 的交接刚确认后的终点副作用：回校释放占用并关闭未履行接棒；
+    接棒的起点生效在 reconcile 主循环下一轮处理。"""
+    now = time.time()
+    if w["to_loc"] != TOUR_CLASSROOM:
+        return
+    occ = active_occupancy(conn, bid)
+    if occ:
+        conn.execute(
+            "UPDATE tour_occupancies SET state='RELEASED', released_at=?, reason='RETURN_CONFIRMED' "
+            "WHERE id=?", (now, occ["id"]))
+    tb = tour_member(conn, w["tour_id"], bid)
+    if tb and tb["state"] != M_WITHDRAWN:
+        conn.execute("UPDATE tour_boards SET state=? WHERE id=?", (M_RETURNED, tb["id"]))
+    opseq = record_op(conn, "TOUR_BOARD_RETURNED", f"{w['tour_id']}:{w['id']}:{bid}", None,
+                      {"board_id": bid, "tour_id": w["tour_id"], "waybill_id": w["id"],
+                       "to": w["to_loc"], "wbb_id": wbb["id"]})
+    add_tour_event(conn, w["tour_id"], bid, "TOUR_BOARD_RETURNED",
+                   {"waybill_id": w["id"], "wbb_id": wbb["id"], "op_seq": opseq})
+    report["effects"].append({"type": "RETURNED", "op_seq": opseq,
+                              "tour_id": w["tour_id"], "waybill_id": w["id"], "board_id": bid})
+    # 关闭该板所有“已预订但尚未履行”的后继接棒及其下游
+    pendings = conn.execute(
+        "SELECT * FROM tour_boards WHERE board_id=? AND role=? AND state=? ORDER BY id",
+        (bid, T_ROLE_RELAY, M_WAITING)).fetchall()
+    for tb3 in pendings:
+        conn.execute("UPDATE tour_boards SET state=? WHERE id=?", (M_CANCELLED, tb3["id"]))
+        op2 = record_op(conn, "TOUR_RELAY_BOOKING_CANCELLED", f"{tb3['tour_id']}:{bid}", None,
+                        {"board_id": bid, "booking_tour_id": tb3["tour_id"],
+                         "from_tour_id": tb3["from_tour_id"], "relay_venue": tb3["relay_venue"],
+                         "reason": "BOARD_RETURNED"})
+        add_tour_event(conn, tb3["tour_id"], bid, "TOUR_RELAY_BOOKING_CANCELLED",
+                       {"reason": "BOARD_RETURNED", "op_seq": op2,
+                        "from_tour_id": tb3["from_tour_id"], "relay_venue": tb3["relay_venue"]})
+        report["effects"].append({"type": "RELAY_BOOKING_CANCELLED", "op_seq": op2,
+                                  "booking_tour_id": tb3["tour_id"], "board_id": bid})
+        for row in conn.execute(
+                "SELECT * FROM tour_waybill_boards WHERE tour_id=? AND board_id=? "
+                "AND confirm_state=?", (tb3["tour_id"], bid, WB_PENDING)).fetchall():
+            mark_blocked(conn, row, "RESERVATION_CANCELLED",
+                         {"booking_tour_id": tb3["tour_id"], "relay_venue": tb3["relay_venue"]})
+            report["blocked"].append({"wbb_id": row["id"], "waybill_id": row["waybill_id"],
+                                      "tour_id": tb3["tour_id"], "reason": "RESERVATION_CANCELLED"})
+        for row in conn.execute(
+                "SELECT wb.* FROM tour_waybill_boards wb JOIN tour_waybills w ON w.id=wb.waybill_id "
+                "WHERE wb.board_id=? AND wb.confirm_state=? AND w.tour_id=? "
+                "AND w.kind='RELAY' AND w.next_tour_id=?",
+                (bid, WB_PENDING, tb3["from_tour_id"], tb3["tour_id"])).fetchall():
+            mark_blocked(conn, row, "BOOKING_CANCELLED",
+                         {"booking_tour_id": tb3["tour_id"], "relay_waybill_id": row["waybill_id"]})
+            report["blocked"].append({"wbb_id": row["id"], "waybill_id": row["waybill_id"],
+                                      "tour_id": tb3["from_tour_id"], "reason": "BOOKING_CANCELLED"})
+
+
+def propagate_blocks(conn, bid, report):
+    """把结构性不可能再确认的 PENDING 板段标记 BLOCKED，并沿下游传播。"""
+    changed = False
+    rows = conn.execute(
+        "SELECT * FROM tour_waybill_boards WHERE board_id=? AND confirm_state=?",
+        (bid, WB_PENDING)).fetchall()
+    for wbb in rows:
+        tb = tour_member(conn, wbb["tour_id"], bid)
+        if tb and tb["state"] == M_WITHDRAWN:
+            mark_blocked(conn, wbb, "BOARD_WITHDRAWN", {"tour_id": wbb["tour_id"]})
+            report["blocked"].append({"wbb_id": wbb["id"], "waybill_id": wbb["waybill_id"],
+                                      "reason": "BOARD_WITHDRAWN"})
+            changed = True
+            continue
+        if tb and tb["state"] == M_CANCELLED:
+            mark_blocked(conn, wbb, "RESERVATION_CANCELLED", {"tour_id": wbb["tour_id"]})
+            report["blocked"].append({"wbb_id": wbb["id"], "waybill_id": wbb["waybill_id"],
+                                      "reason": "RESERVATION_CANCELLED"})
+            changed = True
+            continue
+        # 直接前序支路已阻断 → 下游无条件继承“无法接续”（扫描保留）
+        if wbb["pred_type"] == "WAYBILL":
+            p = conn.execute("SELECT confirm_state,block_reason FROM tour_waybill_boards "
+                             "WHERE waybill_id=? AND board_id=?",
+                             (wbb["pred_waybill_id"], bid)).fetchone()
+            if p and p["confirm_state"] == WB_BLOCKED:
+                mark_blocked(conn, wbb, "PREDECESSOR_BLOCKED",
+                             {"pred_waybill_id": wbb["pred_waybill_id"],
+                              "pred_reason": p["block_reason"]})
+                report["blocked"].append({"wbb_id": wbb["id"], "waybill_id": wbb["waybill_id"],
+                                          "reason": "PREDECESSOR_BLOCKED"})
+                changed = True
+                continue
+        ready, code, _msg, detail = wbb_predicate(conn, wbb)
+        if ready or code in ("WAIT_START_EFFECTIVE", "WAIT_PREDECESSOR"):
+            continue  # 仍在等待扫描或前序，保留
+        reason = {"START_USED": "START_ALREADY_USED",
+                  "PREDECESSOR_ADVANCED": "PREDECESSOR_NOT_LATEST",
+                  "PREDECESSOR_MISSING": "PREDECESSOR_MISSING",
+                  "MEMBER_MISSING": "MEMBER_MISSING"}.get(code, code)
+        mark_blocked(conn, wbb, reason, detail)
+        report["blocked"].append({"wbb_id": wbb["id"], "waybill_id": wbb["waybill_id"], "reason": reason})
+        changed = True
+    return changed
+
+
+def reconcile_board(conn, bid, report=None):
+    """单块板的逐板认定固定点：
+    1) 已确认接棒运单 → 下一单起点生效、占用顺延；
+    2) 两端扫齐且直接前序是最近确认交接/有效未用起点的段，按前序分组、
+       同组多备选按运单登记先后只确认最早一张（同一次补传同时就绪也如此）；
+    3) 级联认定已补齐扫描的后续段；落选/失前序支路与下游置 BLOCKED（扫描保留）。
+    全部写操作在调用方事务内，与本次补传一起原子生效。"""
+    if report is None:
+        report = {"confirmed": [], "blocked": [], "effects": []}
+    for _ in range(256):
+        progressed = False
+        # A. 接棒起点生效（旧单接棒运单已确认 → 成为下一单起点凭据并立即生效）
+        for tb in conn.execute(
+                "SELECT * FROM tour_boards WHERE board_id=? AND role=? AND state=?",
+                (bid, T_ROLE_RELAY, M_WAITING)).fetchall():
+            r = conn.execute(
+                "SELECT wb.*, w.kind AS wkind, w.next_tour_id AS wnext, w.to_loc AS wto, "
+                "w.tour_id AS wtour, w.seq AS wseq "
+                "FROM tour_waybill_boards wb JOIN tour_waybills w ON w.id=wb.waybill_id "
+                "WHERE wb.board_id=? AND wb.confirm_state='CONFIRMED' AND w.kind='RELAY' "
+                "AND w.next_tour_id=? AND w.tour_id=? AND w.to_loc=?",
+                (bid, tb["tour_id"], tb["from_tour_id"], tb["relay_venue"])).fetchone()
+            if not r:
+                continue
+            conn.execute(
+                "UPDATE tour_boards SET state=?, start_effective=1, start_source_wb_id=? WHERE id=?",
+                (M_ACTIVE, r["waybill_id"], tb["id"]))
+            occ = active_occupancy(conn, bid)
+            if occ and occ["tour_id"] != tb["tour_id"]:
+                conn.execute("UPDATE tour_occupancies SET tour_id=? WHERE id=?",
+                             (tb["tour_id"], occ["id"]))
+            old = tour_member(conn, tb["from_tour_id"], bid)
+            if old and old["state"] in (M_ACTIVE, M_WAITING):
+                conn.execute("UPDATE tour_boards SET state=? WHERE id=?", (M_HANDED, old["id"]))
+            payload = {"board_id": bid, "from_tour_id": tb["from_tour_id"],
+                       "tour_id": tb["tour_id"], "relay_venue": tb["relay_venue"],
+                       "relay_waybill_id": r["waybill_id"]}
+            add_tour_event(conn, tb["tour_id"], bid, "TOUR_RELAY_START_ACTIVE", payload)
+            add_tour_event(conn, tb["from_tour_id"], bid, "TOUR_RELAY_HANDED", payload)
+            opseq = record_op(conn, "TOUR_RELAY_HANDOVER",
+                              f"{tb['from_tour_id']}->{tb['tour_id']}:{bid}", None, payload)
+            report["effects"].append({"type": "RELAY_ACTIVE", "op_seq": opseq, **payload})
+            progressed = True
+        # B. 收集当前可确认段（两端扫齐 + 前序就绪）
+        candidates = []
+        for wbb in conn.execute(
+                "SELECT * FROM tour_waybill_boards WHERE board_id=? AND confirm_state=?",
+                (bid, WB_PENDING)).fetchall():
+            _ends, missing = wbb_scan_state(conn, wbb)
+            if missing:
+                continue
+            ready, _code, _msg, _d = wbb_predicate(conn, wbb)
+            if not ready:
+                continue
+            w = conn.execute("SELECT * FROM tour_waybills WHERE id=?", (wbb["waybill_id"],)).fetchone()
+            candidates.append((wbb, w))
+        if not candidates:
+            break
+        groups = {}
+        for wbb, w in candidates:
+            key = (wbb["pred_type"],
+                   wbb["pred_waybill_id"] if wbb["pred_type"] == "WAYBILL" else wbb["tour_id"])
+            groups.setdefault(key, []).append((wbb, w))
+        for group in groups.values():
+            group.sort(key=lambda x: (x[1]["seq"], x[1]["id"]))  # 登记先后即裁决次序
+            win_wbb, win_w = group[0]
+            opseq = record_op(conn, "TOUR_SEGMENT_CONFIRMED", win_wbb["id"], None,
+                              {"board_id": bid, "tour_id": win_w["tour_id"],
+                               "waybill_id": win_w["id"], "seq": win_w["seq"],
+                               "from": win_w["from_loc"], "to": win_w["to_loc"],
+                               "kind": win_w["kind"], "pred": pred_ref_dict(win_wbb)})
+            conn.execute(
+                "UPDATE tour_waybill_boards SET confirm_state=?, confirmed_at=?, "
+                "confirm_op_seq=?, block_reason=NULL, block_detail='{}' WHERE id=?",
+                (WB_CONFIRMED, time.time(), opseq, win_wbb["id"]))
+            ends, _missing = wbb_scan_state(conn, win_wbb)
+            msg_ids = sorted({m for e in ends.values() for m in e["message_ids"]})
+            conn.execute("UPDATE tour_waybill_boards SET confirmed_msg_ids=? WHERE id=?",
+                         (json.dumps(msg_ids, ensure_ascii=False), win_wbb["id"]))
+            add_tour_event(conn, win_w["tour_id"], bid, "TOUR_SEGMENT_CONFIRMED",
+                            {"waybill_id": win_w["id"], "seq": win_w["seq"],
+                             "from": win_w["from_loc"], "to": win_w["to_loc"],
+                             "kind": win_w["kind"], "message_ids": msg_ids, "op_seq": opseq})
+            report["confirmed"].append(
+                {"wbb_id": win_wbb["id"], "waybill_id": win_w["id"], "tour_id": win_w["tour_id"],
+                 "seq": win_w["seq"], "kind": win_w["kind"],
+                 "from": win_w["from_loc"], "to": win_w["to_loc"],
+                 "op_seq": opseq, "message_ids": msg_ids})
+            for lose_wbb, lose_w in group[1:]:
+                detail = {"selected_waybill_id": win_w["id"], "selected_seq": win_w["seq"],
+                          "registered_seq": lose_w["seq"]}
+                mark_blocked(conn, lose_wbb, "ALTERNATIVE_NOT_SELECTED", detail)
+                report["blocked"].append({"wbb_id": lose_wbb["id"], "waybill_id": lose_w["id"],
+                                          "tour_id": lose_w["tour_id"],
+                                          "reason": "ALTERNATIVE_NOT_SELECTED"})
+            apply_terminal_effects(conn, bid, win_w, win_wbb, report)
+            progressed = True
+        if not progressed:
+            break
+    for _ in range(128):
+        if not propagate_blocks(conn, bid, report):
+            break
+    return report
+
+
+def reconcile_tour(conn, tid):
+    bids = [r["board_id"] for r in conn.execute(
+        "SELECT DISTINCT board_id FROM tour_boards WHERE tour_id=?", (tid,))]
+    reports = {}
+    for bid in bids:
+        reports[bid] = reconcile_board(conn, bid)
+    return reports
+
+
+def reconcile_all():
+    """启动时防御性重放认定（所有事实均已持久化，正常路径下补传事务已收敛）。"""
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for r in conn.execute("SELECT DISTINCT board_id FROM tour_boards").fetchall():
+                reconcile_board(conn, r["board_id"])
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def wbb_json(conn, wbb):
+    w = conn.execute(
+        "SELECT seq,code,from_loc,to_loc,kind,tour_id,next_tour_id FROM tour_waybills WHERE id=?",
+        (wbb["waybill_id"],)).fetchone()
+    ends, missing = wbb_scan_state(conn, wbb)
+    state = wbb["confirm_state"]
+    if state == WB_CONFIRMED:
+        diag_code, diag_msg, detail = ("CONFIRMED",
+            "两端都扫到该板，且直接前序已是最近确认交接/有效未用起点：本段交接已确认",
+            {"message_ids": json.loads(wbb["confirmed_msg_ids"] or "[]"),
+             "op_seq": wbb["confirm_op_seq"]})
+    elif state == WB_BLOCKED:
+        reason = wbb["block_reason"] or "UNKNOWN"
+        diag_code, diag_msg, detail = reason, BLOCK_REASONS_ZH.get(reason, reason), \
+            json.loads(wbb["block_detail"] or "{}")
+    else:
+        if missing:
+            diag_code = "MISSING_SCAN"
+            diag_msg = "缺少" + "、".join(END_ZH[s] for s in missing) + \
+                       "扫描；两端补齐且前序就绪后由补传事务自动认定"
+            detail = {"missing_ends": missing}
+        else:
+            ready, code, msg, d = wbb_predicate(conn, wbb)
+            if ready:
+                diag_code, diag_msg, detail = "READY", "两端扫描已齐且前序就绪", d
+            else:
+                diag_code, diag_msg, detail = code, msg, d
+    return {
+        "id": wbb["id"], "waybill_id": wbb["waybill_id"], "tour_id": wbb["tour_id"],
+        "board_id": wbb["board_id"], "ord": wbb["ord"], "pred": pred_ref_dict(wbb),
+        "state": state, "state_zh": WB_STATE_ZH.get(state, state),
+        "waybill_seq": w["seq"] if w else None, "waybill_code": w["code"] if w else "",
+        "from": location_view(conn, w["from_loc"]) if w else None,
+        "to": location_view(conn, w["to_loc"]) if w else None,
+        "kind": w["kind"] if w else None, "next_tour_id": w["next_tour_id"] if w else None,
+        "scan_ends": {s: {"scanned": ends[s]["scanned"], "message_ids": ends[s]["message_ids"]}
+                      for s in (END_FROM, END_TO)},
+        "missing_ends": missing,
+        "confirmed_at": wbb["confirmed_at"], "confirm_op_seq": wbb["confirm_op_seq"],
+        "confirmed_message_ids": json.loads(wbb["confirmed_msg_ids"] or "[]"),
+        "block_reason": wbb["block_reason"],
+        "block_detail": json.loads(wbb["block_detail"] or "{}"),
+        "diagnosis": {"code": diag_code, "message": diag_msg, "detail": detail}}
+
+
+def waybill_json(conn, w):
+    rows = conn.execute(
+        "SELECT * FROM tour_waybill_boards WHERE waybill_id=? ORDER BY ord,id", (w["id"],)).fetchall()
+    return {
+        "id": w["id"], "tour_id": w["tour_id"], "seq": w["seq"], "code": w["code"],
+        "kind": w["kind"],
+        "kind_zh": "接棒运单（指定下一单）" if w["kind"] == "RELAY" else "普通运输",
+        "from": location_view(conn, w["from_loc"]), "to": location_view(conn, w["to_loc"]),
+        "next_tour_id": w["next_tour_id"], "note": w["note"], "request_id": w["request_id"],
+        "created_at": w["created_at"],
+        "boards": [wbb_json(conn, x) for x in rows]}
+
+
+def tour_message_json(conn, m):
+    return {"id": m["id"], "msg_id": m["msg_id"], "tour_id": m["tour_id"],
+            "waybill_id": m["waybill_id"], "end_side": m["end_side"],
+            "end_zh": END_ZH[m["end_side"]], "boards": json.loads(m["board_ids_json"]),
+            "board_count": m["board_count"], "request_id": m["request_id"],
+            "created_at": m["created_at"]}
+
+
+def tour_member_json(conn, tb):
+    b = conn.execute("SELECT code,name FROM boards WHERE id=?", (tb["board_id"],)).fetchone()
+    summary = board_tour_summary(conn, tb["board_id"])
+    anchor_code = tb["relay_venue"] if tb["role"] == T_ROLE_RELAY else TOUR_CLASSROOM
+    segs = conn.execute(
+        "SELECT * FROM tour_waybill_boards WHERE tour_id=? AND board_id=? ORDER BY id",
+        (tb["tour_id"], tb["board_id"])).fetchall()
+    from_code = None
+    if tb["from_tour_id"]:
+        ft = conn.execute("SELECT code,name FROM tours WHERE id=?", (tb["from_tour_id"],)).fetchone()
+        from_code = {"id": tb["from_tour_id"], "code": ft["code"] if ft else None,
+                     "name": ft["name"] if ft else None}
+    return {
+        "id": tb["id"], "tour_id": tb["tour_id"], "board_id": tb["board_id"],
+        "board_code": b["code"] if b else f"板#{tb['board_id']}",
+        "board_name": b["name"] if b else "",
+        "role": tb["role"],
+        "role_zh": "教室起运板" if tb["role"] == T_ROLE_CLASS else "在外接棒板",
+        "ord": tb["ord"], "state": tb["state"], "state_zh": MEMBER_STATE_ZH.get(tb["state"], tb["state"]),
+        "from_tour": from_code,
+        "relay_venue": location_view(conn, tb["relay_venue"]) if tb["relay_venue"] else None,
+        "start": {"location": location_view(conn, anchor_code),
+                  "effective": bool(tb["start_effective"]),
+                  "source_waybill_id": tb["start_source_wb_id"]},
+        "occupation": {"occupied": summary["occupied"],
+                       "current_tour_id": summary["current_tour_id"]},
+        "custodian": summary["custodian"], "custody_basis": summary["custody_basis"],
+        "reusable_in_classroom": summary["reusable_in_classroom"],
+        "pending_relay": summary["pending_relay"],
+        "confirmed_path": summary["confirmed_path"],
+        "segments": [wbb_json(conn, x) for x in segs]}
+
+
+def tour_json(conn, tid):
+    t = conn.execute("SELECT * FROM tours WHERE id=?", (tid,)).fetchone()
+    if not t:
+        return None
+    locs = [location_view(conn, r["code"]) for r in
+            conn.execute("SELECT code FROM tour_locations ORDER BY rowid")]
+    mrows = conn.execute("SELECT * FROM tour_boards WHERE tour_id=? ORDER BY ord,id", (tid,)).fetchall()
+    members = [tour_member_json(conn, x) for x in mrows]
+    wrows = conn.execute("SELECT * FROM tour_waybills WHERE tour_id=? ORDER BY seq,id", (tid,)).fetchall()
+    wbs = [waybill_json(conn, w) for w in wrows]
+    msgs = [tour_message_json(conn, m) for m in conn.execute(
+        "SELECT * FROM tour_scan_messages WHERE tour_id=? ORDER BY id", (tid,)).fetchall()]
+    events = [{"id": r["id"], "type": r["type"], "board_id": r["board_id"],
+               "payload": json.loads(r["payload"] or "{}"), "at": r["created_at"]}
+              for r in conn.execute(
+                  "SELECT id,board_id,type,payload,created_at FROM tour_events WHERE tour_id=? ORDER BY id",
+                  (tid,)).fetchall()]
+    confirmed_segments = sum(1 for m in members for s in m["segments"] if s["state"] == WB_CONFIRMED)
+    blocked_segments = sum(1 for m in members for s in m["segments"] if s["state"] == WB_BLOCKED)
+    return {
+        "id": t["id"], "code": t["code"], "name": t["name"], "status": t["status"],
+        "status_zh": "办理中" if t["status"] == "OPEN" else t["status"],
+        "note": t["note"], "request_id": t["request_id"], "created_at": t["created_at"],
+        "locations": locs, "boards": members, "waybills": wbs, "messages": msgs, "events": events,
+        "summary": {"board_count": len(members),
+                    "classroom_boards": sum(1 for m in members if m["role"] == T_ROLE_CLASS),
+                    "relay_boards": sum(1 for m in members if m["role"] == T_ROLE_RELAY),
+                    "occupied_count": sum(1 for m in members if m["occupation"]["occupied"]),
+                    "reusable_count": sum(1 for m in members if m["reusable_in_classroom"]),
+                    "confirmed_segments": confirmed_segments,
+                    "blocked_segments": blocked_segments}}
+
+
+# ---- 开巡展单（整体受理或拒绝） ----
+def act_create_tour(body):
+    req = body.get("request_id")
+    if req is not None and not isinstance(req, str):
+        raise ApiError(400, "request_id 必须是字符串")
+    code = body.get("code")
+    if code is not None:
+        code = str(code).strip() or None
+        if code and len(code) > 40:
+            raise ApiError(400, "巡展单编号 code 最长 40 字")
+    name = str(body.get("name", "") or "").strip()[:60]
+    note = str(body.get("note", "") or "").strip()[:200]
+    raw_boards = body.get("boards", body.get("items"))
+    if not isinstance(raw_boards, list) or not raw_boards:
+        raise ApiError(400, "必须提供非空 boards 名单，每项 {board_id, kind:'CLASSROOM'|'RELAY', ...}")
+    entries, seen = [], set()
+    for i, e in enumerate(raw_boards):
+        if isinstance(e, int):
+            e = {"board_id": e}
+        if not isinstance(e, dict):
+            raise ApiError(400, f"boards[{i}] 必须是板编号整数或对象")
+        bid = e.get("board_id", e.get("board", e.get("id")))
+        bid = as_int(bid, f"boards[{i}].board_id")
+        if bid in seen:
+            raise ApiError(400, f"同一张板 #{bid} 在一张巡展单内只能出现一次")
+        seen.add(bid)
+        raw_role = str(e.get("kind", e.get("role", "CLASSROOM")) or "CLASSROOM").strip().upper()
+        if raw_role in ("CLASSROOM", "CLASS", "START", "CLASSROOM_START", "教室", "教室起运"):
+            role = T_ROLE_CLASS
+        elif raw_role in ("RELAY", "HANDOVER", "NEXT", "RELAY_START", "接棒", "在外接棒", "接棒板"):
+            role = T_ROLE_RELAY
+        else:
+            raise ApiError(400, f"boards[{i}] 的 kind 只能是 CLASSROOM（教室起运）或 RELAY（在外接棒）")
+        entries.append({"board_id": bid, "role": role, "raw": e})
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if req:
+                hit = idem_lookup(conn, f"tour-open:{req}")
+                if hit:
+                    return hit
+            if code and conn.execute("SELECT 1 FROM tours WHERE code=?", (code,)).fetchone():
+                raise ApiError(409, f"巡展单编号「{code}」已存在")
+            for loc in (body.get("locations") or []):
+                resolve_location(conn, loc)
+            cur = conn.execute(
+                "INSERT INTO tours(code,name,status,note,request_id,created_at) VALUES(?,?,?,?,?,?)",
+                (code, name, "OPEN", note, req, time.time()))
+            tid = cur.lastrowid
+            if not code:
+                code = f"巡展单#{tid}"
+                conn.execute("UPDATE tours SET code=? WHERE id=?", (code, tid))
+            for ord_i, ent in enumerate(entries):
+                bid, role, raw = ent["board_id"], ent["role"], ent["raw"]
+                b = conn.execute("SELECT * FROM boards WHERE id=?", (bid,)).fetchone()
+                if not b:
+                    raise ApiError(404, f"展板 #{bid} 不存在")
+                layer_n = conn.execute("SELECT COUNT(*) n FROM board_layers WHERE board_id=?",
+                                       (bid,)).fetchone()["n"]
+                if layer_n <= 0:
+                    raise ApiError(409, f"展板「{b['code']}」没有任何纸层，不能开巡展单")
+                if b["status"] != BOARD_IDLE:
+                    raise ApiError(409, f"展板「{b['code']}」当前状态 {b['status']}（{BOARD_STATUS_ZH.get(b['status'])}），"
+                                        f"未挂展（IDLE）的板才能从教室起运")
+                if role == T_ROLE_CLASS:
+                    occ = active_occupancy(conn, bid)
+                    if occ:
+                        t = conn.execute("SELECT code FROM tours WHERE id=?", (occ["tour_id"],)).fetchone()
+                        raise ApiError(409, f"展板「{b['code']}」已被巡展单"
+                                            f"「{t['code'] if t else occ['tour_id']}」占用，"
+                                            f"未回校解除前不能再从教室起运")
+                    conn.execute(
+                        "INSERT INTO tour_boards(tour_id,board_id,role,ord,state,start_effective,created_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (tid, bid, T_ROLE_CLASS, ord_i, M_ACTIVE, 1, time.time()))
+                    conn.execute(
+                        "INSERT INTO tour_occupancies(board_id,tour_id,state,reason,created_at) "
+                        "VALUES(?,?, 'ACTIVE','TOUR_OPEN_CLASSROOM',?)", (bid, tid, time.time()))
+                    add_tour_event(conn, tid, bid, "TOUR_BOARD_ADDED_CLASSROOM",
+                                   {"board_code": b["code"], "ord": ord_i})
+                else:
+                    ftid = raw.get("from_tour_id", raw.get("current_tour_id", raw.get("from_tour")))
+                    ftid = as_int(ftid, "RELAY 板的 from_tour_id（指定当前巡展单）")
+                    ft = conn.execute("SELECT * FROM tours WHERE id=?", (ftid,)).fetchone()
+                    if not ft:
+                        raise ApiError(404, f"指定的当前巡展单 #{ftid} 不存在")
+                    venue_raw = raw.get("relay_venue", raw.get("handover_venue", raw.get("venue")))
+                    if venue_raw is None:
+                        raise ApiError(400, f"外接棒板 #{bid} 必须指定 relay_venue（约定接棒场馆）")
+                    vcode, vname, vkind = resolve_location(conn, venue_raw)
+                    if vkind != LOC_KIND_VENUE:
+                        raise ApiError(400, "约定接棒场馆必须是校外场馆，不能是纸艺教室")
+                    custody = board_current_custody(conn, bid)
+                    if not custody["occupied"] or custody["tour_id"] != ftid:
+                        raise ApiError(409, f"展板「{b['code']}」当前不在巡展单 #{ftid} 的在外占用中，"
+                                            f"不能把它作为该单的在外板纳入下一单")
+                    if custody["location"]["kind"] != LOC_KIND_VENUE:
+                        raise ApiError(409, f"展板「{b['code']}」尚未确认到达校外场馆"
+                                            f"（当前保管地点=「{custody['location']['name']}」），不能预约接棒")
+                    wait = conn.execute(
+                        "SELECT tb.id,tb.tour_id,t.code FROM tour_boards tb LEFT JOIN tours t ON t.id=tb.tour_id "
+                        "WHERE tb.board_id=? AND tb.role=? AND tb.state=? ORDER BY tb.id LIMIT 1",
+                        (bid, T_ROLE_RELAY, M_WAITING)).fetchone()
+                    if wait:
+                        raise ApiError(409, f"展板「{b['code']}」已有尚未接棒的后继预订"
+                                            f"（下一单#{wait['tour_id']}「{wait['code']}」）；"
+                                            f"每块在外的板只能从当前办理中的巡展预订一个后继")
+                    conn.execute(
+                        "INSERT INTO tour_boards(tour_id,board_id,role,ord,state,from_tour_id,"
+                        "relay_venue,start_effective,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (tid, bid, T_ROLE_RELAY, ord_i, M_WAITING, ftid, vcode, 0, time.time()))
+                    add_tour_event(conn, tid, bid, "TOUR_BOARD_ADDED_RELAY",
+                                   {"board_code": b["code"], "from_tour_id": ftid,
+                                    "relay_venue": vcode, "relay_venue_name": vname})
+            opseq = record_op(conn, "TOUR_OPENED", tid, req,
+                              {"code": code, "boards": [{"board_id": e["board_id"], "role": e["role"]}
+                                                        for e in entries]})
+            obj = {"idempotent": False, "op_seq": opseq, "tour": tour_json(conn, tid)}
+            if req:
+                idem_store(conn, f"tour-open:{req}", 201, obj)
+            conn.commit()
+            return 201, obj
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def act_list_tours():
+    with LOCK:
+        conn = db()
+        try:
+            ids = [r["id"] for r in conn.execute("SELECT id FROM tours ORDER BY id")]
+            return 200, {"tours": [tour_json(conn, i) for i in ids], "count": len(ids)}
+        finally:
+            conn.close()
+
+
+def act_get_tour(tid):
+    with LOCK:
+        conn = db()
+        try:
+            obj = tour_json(conn, tid)
+            if not obj:
+                raise ApiError(404, "巡展单不存在")
+            return 200, obj
+        finally:
+            conn.close()
+
+
+# ---- 登记运单（运输段 / 接棒段 / 备选） ----
+def act_create_waybill(tid, body):
+    req = body.get("request_id")
+    if req is not None and not isinstance(req, str):
+        raise ApiError(400, "request_id 必须是字符串")
+    code = str(body.get("code", "") or "").strip()[:40]
+    note = str(body.get("note", "") or "").strip()[:200]
+    kind_raw = str(body.get("kind", "") or "").strip().upper()
+    next_tour = body.get("next_tour_id", body.get("next_tour"))
+    if next_tour is not None:
+        next_tour = as_int(next_tour, "next_tour_id")
+    is_relay = kind_raw == "RELAY" or next_tour is not None or kind_raw in ("HANDOVER", "接棒")
+    if kind_raw in ("NORMAL", "TRANSPORT", "普通") and next_tour is not None:
+        raise ApiError(400, "指定 next_tour_id 的运单必须是 RELAY 接棒运单")
+    raw_specs = body.get("boards")
+    preds_map = body.get("predecessors")
+    board_ids = body.get("board_ids")
+    specs = []  # (bid, pred_dict)
+    if isinstance(raw_specs, list) and raw_specs:
+        for i, e in enumerate(raw_specs):
+            if isinstance(e, int):
+                bid, pred = e, None
+            elif isinstance(e, dict):
+                bid = e.get("board_id", e.get("board", e.get("id")))
+                pred = e.get("pred", e.get("predecessor"))
+                if pred is None and "pred_type" in e:
+                    pred = {"type": e["pred_type"], "waybill_id": e.get("pred_waybill_id")}
+            else:
+                raise ApiError(400, f"boards[{i}] 必须是板编号或 {{board_id,pred}} 对象")
+            bid = as_int(bid, f"boards[{i}].board_id")
+            if pred is None and isinstance(preds_map, dict):
+                pred = preds_map.get(str(bid), preds_map.get(bid))
+            pred = parse_pred_spec(pred)
+            if pred is None:
+                raise ApiError(400, f"运单必须注明板 #{bid} 的直接前序 pred（START 或 WAYBILL）")
+            specs.append((bid, pred))
+    elif isinstance(board_ids, list) and board_ids:
+        if not isinstance(preds_map, dict):
+            raise ApiError(400, "使用 board_ids 时必须同时提供 predecessors 映射")
+        for bid0 in board_ids:
+            bid = as_int(bid0, "board_ids[]")
+            pred = parse_pred_spec(preds_map.get(str(bid), preds_map.get(bid)))
+            if pred is None:
+                raise ApiError(400, f"predecessors 缺少板 #{bid} 的直接前序")
+            specs.append((bid, pred))
+    else:
+        raise ApiError(400, "必须提供 boards:[{board_id,pred}]（或 board_ids + predecessors）")
+    if len({b for b, _ in specs}) != len(specs):
+        raise ApiError(400, "同一张运单内板不能重复")
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if req:
+                hit = idem_lookup(conn, f"tour-wb:{req}")
+                if hit:
+                    return hit
+            t = conn.execute("SELECT * FROM tours WHERE id=?", (tid,)).fetchone()
+            if not t:
+                raise ApiError(404, "巡展单不存在")
+            from_code, _fn, from_kind = resolve_location(conn, body.get("from", body.get("from_loc")))
+            to_code, _tn, to_kind = resolve_location(conn, body.get("to", body.get("to_loc")))
+            if is_relay:
+                if next_tour is None:
+                    raise ApiError(400, "接棒运单必须指定预订的下一单 next_tour_id")
+                nt = conn.execute("SELECT id FROM tours WHERE id=?", (next_tour,)).fetchone()
+                if not nt:
+                    raise ApiError(404, f"预订的下一巡展单 #{next_tour} 不存在")
+            elif from_code == to_code:
+                raise ApiError(400, "普通运输的发出地点和接收地点必须不同（同馆交接请用 RELAY 接棒运单）")
+            # 逐板结构校验（全部通过才写运单，整体拒绝）
+            for bid, pred in specs:
+                b = conn.execute("SELECT code FROM boards WHERE id=?", (bid,)).fetchone()
+                if not b:
+                    raise ApiError(404, f"展板 #{bid} 不存在")
+                tb = tour_member(conn, tid, bid)
+                if not tb:
+                    raise ApiError(409, f"展板「{b['code']}」不在巡展单#{tid} 的名单中，"
+                                        f"不能登记到本单运单")
+                if pred["type"] == "START":
+                    anchor = tb["relay_venue"] if tb["role"] == T_ROLE_RELAY else TOUR_CLASSROOM
+                    if from_code != anchor:
+                        av = location_view(conn, anchor)
+                        raise ApiError(409, f"板「{b['code']}」引用本单起点时，本段发出地必须是起点"
+                                            f"「{av['name']}({anchor})」，实际为「{from_code}」")
+                else:
+                    pw = conn.execute("SELECT * FROM tour_waybills WHERE id=?",
+                                      (pred["waybill_id"],)).fetchone()
+                    if not pw or pw["tour_id"] != tid:
+                        raise ApiError(409, f"板「{b['code']}」的前序运单 #{pred['waybill_id']} "
+                                            f"必须是本巡展单已登记的运单")
+                    pbb = conn.execute(
+                        "SELECT id FROM tour_waybill_boards WHERE waybill_id=? AND board_id=?",
+                        (pw["id"], bid)).fetchone()
+                    if not pbb:
+                        raise ApiError(409, f"前序运单 #{pw['id']} 的计划板不含展板「{b['code']}」")
+                    if pw["to_loc"] != from_code:
+                        raise ApiError(409, f"板「{b['code']}」前序运单#{pw['id']} 的接收地点是"
+                                            f"「{pw['to_loc']}」，不等于本段发出地「{from_code}」")
+                    if pw["to_loc"] == TOUR_CLASSROOM:
+                        raise ApiError(409, f"回教室是板「{b['code']}」在本单的终点，"
+                                            f"不能从回校运单#{pw['id']} 再开旧单运输段")
+                    if pw["kind"] == "RELAY" and pw["next_tour_id"] is not None:
+                        raise ApiError(409, f"向下一单交接是板「{b['code']}」在旧单的终点"
+                                            f"（接棒运单#{pw['id']}→巡展单#{pw['next_tour_id']}），"
+                                            f"不能从该终点再开旧单运输段")
+                if is_relay:
+                    ntb = tour_member(conn, next_tour, bid)
+                    if not ntb or ntb["role"] != T_ROLE_RELAY or ntb["from_tour_id"] != tid:
+                        raise ApiError(409, f"接棒运单的板「{b['code']}」必须已在巡展单#{next_tour} "
+                                            f"中作为来自本单#{tid} 的接棒板登记")
+                    if ntb["state"] != M_WAITING:
+                        raise ApiError(409, f"板「{b['code']}」在巡展单#{next_tour} 的接棒预订状态为 "
+                                            f"{ntb['state']}，接棒运单不能重复履行")
+                    if ntb["relay_venue"] != to_code:
+                        tv = location_view(conn, ntb["relay_venue"])
+                        raise ApiError(409, f"接棒运单目的地「{to_code}」与约定接棒场馆"
+                                            f"「{tv['name']}({ntb['relay_venue']})」不一致")
+            seq = conn.execute("SELECT COALESCE(MAX(seq),0)+1 AS s FROM tour_waybills WHERE tour_id=?",
+                               (tid,)).fetchone()["s"]
+            wid = conn.execute(
+                "INSERT INTO tour_waybills(tour_id,seq,code,from_loc,to_loc,kind,next_tour_id,note,"
+                "request_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (tid, seq, code, from_code, to_code, "RELAY" if is_relay else "NORMAL",
+                 next_tour if is_relay else None, note, req, time.time())).lastrowid
+            for ord_i, (bid, pred) in enumerate(specs):
+                conn.execute(
+                    "INSERT INTO tour_waybill_boards(waybill_id,tour_id,board_id,ord,pred_type,"
+                    "pred_waybill_id,confirm_state) VALUES(?,?,?,?,?,?,?)",
+                    (wid, tid, bid, ord_i, pred["type"],
+                     pred.get("waybill_id") if pred["type"] == "WAYBILL" else None, WB_PENDING))
+            add_tour_event(conn, tid, None, "TOUR_WAYBILL_REGISTERED",
+                           {"waybill_id": wid, "seq": seq, "from": from_code, "to": to_code,
+                            "kind": "RELAY" if is_relay else "NORMAL", "next_tour_id": next_tour,
+                            "boards": [b for b, _ in specs]})
+            opseq = record_op(conn, "TOUR_WAYBILL_REGISTERED", wid, req,
+                              {"tour_id": tid, "seq": seq, "from": from_code, "to": to_code,
+                               "kind": "RELAY" if is_relay else "NORMAL",
+                               "next_tour_id": next_tour,
+                               "boards": [{"board_id": b, "pred": p} for b, p in specs]})
+            # 登记不带来新扫描；仍跑一次认定以保持派生状态收敛
+            for bid, _p in specs:
+                reconcile_board(conn, bid)
+            w = conn.execute("SELECT * FROM tour_waybills WHERE id=?", (wid,)).fetchone()
+            obj = {"idempotent": False, "op_seq": opseq, "waybill_id": wid, "seq": seq,
+                   "waybill": waybill_json(conn, w), "tour": tour_json(conn, tid)}
+            if req:
+                idem_store(conn, f"tour-wb:{req}", 201, obj)
+            conn.commit()
+            return 201, obj
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+# ---- 两端补传扫描（消息编号巡展内唯一 + 逐板认定） ----
+def act_upload_scans(tid, wid, body):
+    msg_id = body.get("msg_id")
+    if not isinstance(msg_id, str) or not msg_id.strip():
+        raise ApiError(400, "必须提供消息编号 msg_id（巡展内唯一）")
+    msg_id = msg_id.strip()[:80]
+    end = parse_end_side(body.get("end", body.get("side", body.get("end_side"))))
+    raw_boards = body.get("boards", body.get("board_ids"))
+    if not isinstance(raw_boards, list) or not raw_boards:
+        raise ApiError(400, "必须提供本消息实际扫到的板 boards:[board_id,...]")
+    boards = sorted({as_int(x, "boards[]") for x in raw_boards})
+    req = body.get("request_id")
+    if req is not None and not isinstance(req, str):
+        raise ApiError(400, "request_id 必须是字符串")
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            t = conn.execute("SELECT id FROM tours WHERE id=?", (tid,)).fetchone()
+            if not t:
+                raise ApiError(404, "巡展单不存在")
+            w = conn.execute("SELECT * FROM tour_waybills WHERE id=?", (wid,)).fetchone()
+            if not w or w["tour_id"] != tid:
+                raise ApiError(404, "运单不存在或不属于该巡展单")
+            old = conn.execute(
+                "SELECT * FROM tour_scan_messages WHERE tour_id=? AND msg_id=?",
+                (tid, msg_id)).fetchone()
+            if old:
+                same_set = json.loads(old["board_ids_json"]) == boards
+                if old["waybill_id"] == wid and old["end_side"] == end and same_set:
+                    conn.commit()  # 同号同运单、同端、同板集合：返回原回执
+                    return (old["receipt_code"] or 200,
+                            json.loads(old["receipt_json"] or "{}"))
+                raise ApiError(409, f"消息编号在巡展内唯一：msg_id「{msg_id}」已用于运单#{old['waybill_id']}"
+                                    f"/{END_ZH[old['end_side']]}/板集{json.loads(old['board_ids_json'])}；"
+                                    f"同号重送必须同运单、同端、同板集合，改内容一律拒绝")
+            planned = {r["board_id"] for r in conn.execute(
+                "SELECT board_id FROM tour_waybill_boards WHERE waybill_id=?", (wid,)).fetchall()}
+            off = [b for b in boards if b not in planned]
+            if off:
+                raise ApiError(409, f"板 {off} 不在运单#{wid} 的计划清单内，清单外的板不能上报")
+            for bid in boards:
+                if not conn.execute("SELECT 1 FROM boards WHERE id=?", (bid,)).fetchone():
+                    raise ApiError(404, f"展板 #{bid} 不存在")
+            now = time.time()
+            mid = conn.execute(
+                "INSERT INTO tour_scan_messages(tour_id,msg_id,waybill_id,end_side,board_ids_json,"
+                "board_count,request_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (tid, msg_id, wid, end, json.dumps(boards), len(boards), req, now)).lastrowid
+            for bid in boards:
+                conn.execute(
+                    "INSERT INTO tour_scan_hits(message_id,tour_id,waybill_id,end_side,board_id,created_at) "
+                    "VALUES(?,?,?,?,?,?)", (mid, tid, wid, end, bid, now))
+            opseq = record_op(conn, "TOUR_SCAN_MESSAGE", mid, req,
+                              {"tour_id": tid, "waybill_id": wid, "msg_id": msg_id,
+                               "end": end, "boards": boards})
+            settlements = []
+            for bid in boards:
+                rep = reconcile_board(conn, bid)
+                settlements.append({"board_id": bid,
+                                    "newly_confirmed": rep["confirmed"],
+                                    "newly_blocked": rep["blocked"],
+                                    "effects": rep["effects"],
+                                    "tour_state": board_tour_summary(conn, bid)})
+            mrow = conn.execute("SELECT * FROM tour_scan_messages WHERE id=?", (mid,)).fetchone()
+            obj = {"idempotent": False, "op_seq": opseq,
+                   "message": tour_message_json(conn, mrow),
+                   "settlements": settlements, "tour": tour_json(conn, tid)}
+            conn.execute("UPDATE tour_scan_messages SET receipt_code=200,receipt_json=? WHERE id=?",
+                         (json.dumps(obj, ensure_ascii=False), mid))
+            conn.commit()
+            return 200, obj
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+# ---- 教室起运板无扫描单独撤出 ----
+def act_withdraw_tour_board(tid, bid, body):
+    req = (body or {}).get("request_id")
+    if req is not None and not isinstance(req, str):
+        raise ApiError(400, "request_id 必须是字符串")
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            t = conn.execute("SELECT id,code FROM tours WHERE id=?", (tid,)).fetchone()
+            if not t:
+                raise ApiError(404, "巡展单不存在")
+            tb = tour_member(conn, tid, bid)
+            if not tb:
+                raise ApiError(404, f"巡展单#{tid} 名单中没有展板 #{bid}")
+            b = conn.execute("SELECT code FROM boards WHERE id=?", (bid,)).fetchone()
+            if tb["role"] != T_ROLE_CLASS:
+                raise ApiError(409, f"展板「{b['code']}」是在外接棒板，不能按教室起运板撤出；"
+                                    f"请通过接棒/回校运单确认办理")
+            if tb["state"] == M_WITHDRAWN:
+                conn.commit()
+                return 200, {"idempotent": True, "withdrawn": True, "tour_id": tid, "board_id": bid,
+                             "tour": tour_json(conn, tid)}
+            scan_n = conn.execute(
+                "SELECT COUNT(*) n FROM tour_scan_hits WHERE tour_id=? AND board_id=?",
+                (tid, bid)).fetchone()["n"]
+            if scan_n > 0:
+                msgs = [r["msg_id"] for r in conn.execute(
+                    "SELECT DISTINCT m.msg_id FROM tour_scan_hits h JOIN tour_scan_messages m ON m.id=h.message_id "
+                    "WHERE h.tour_id=? AND h.board_id=? ORDER BY m.id", (tid, bid)).fetchall()]
+                raise ApiError(409, f"展板「{b['code']}」在本单已有 {scan_n} 条扫描命中"
+                                    f"（消息 {msgs[:5]}），不能撤出；请补齐两端扫描并按运单确认交接")
+            now = time.time()
+            conn.execute("UPDATE tour_boards SET state=? WHERE id=?", (M_WITHDRAWN, tb["id"]))
+            occ = active_occupancy(conn, bid)
+            if occ:
+                conn.execute(
+                    "UPDATE tour_occupancies SET state='RELEASED', released_at=?, reason='MANUAL_WITHDRAW' "
+                    "WHERE id=?", (now, occ["id"]))
+            for row in conn.execute(
+                    "SELECT * FROM tour_waybill_boards WHERE tour_id=? AND board_id=? "
+                    "AND confirm_state=?", (tid, bid, WB_PENDING)).fetchall():
+                mark_blocked(conn, row, "BOARD_WITHDRAWN", {"tour_id": tid})
+            reconcile_board(conn, bid)
+            opseq = record_op(conn, "TOUR_BOARD_WITHDRAWN", f"{tid}:{bid}", req,
+                              {"tour_id": tid, "board_id": bid, "board_code": b["code"]})
+            add_tour_event(conn, tid, bid, "TOUR_BOARD_WITHDRAWN",
+                           {"board_code": b["code"], "op_seq": opseq})
+            conn.commit()
+            return 200, {"idempotent": False, "withdrawn": True, "op_seq": opseq,
+                         "tour_id": tid, "board_id": bid,
+                         "board": board_json(conn, bid), "tour": tour_json(conn, tid)}
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
 # ---------------------------------------------------------------- HTTP 层
 def send_json(h, code, obj):
     body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -2536,6 +3756,13 @@ class Handler(BaseHTTPRequestHandler):
                 if m:
                     code, obj = act_get_board(int(m.group(1)))
                     return send_json(self, code, obj)
+                if path == "/tours":
+                    code, obj = act_list_tours()
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/tours/(\d+)", path)
+                if m:
+                    code, obj = act_get_tour(int(m.group(1)))
+                    return send_json(self, code, obj)
             else:
                 body = self._body()
                 if path == "/papers":
@@ -2598,6 +3825,21 @@ class Handler(BaseHTTPRequestHandler):
                 if m:
                     code, obj = act_move_layers(int(m.group(1)), body)
                     return send_json(self, code, obj)
+                if path == "/tours":
+                    code, obj = act_create_tour(body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/tours/(\d+)/waybills", path)
+                if m:
+                    code, obj = act_create_waybill(int(m.group(1)), body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/tours/(\d+)/waybills/(\d+)/scans", path)
+                if m:
+                    code, obj = act_upload_scans(int(m.group(1)), int(m.group(2)), body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/tours/(\d+)/boards/(\d+)/withdraw", path)
+                if m:
+                    code, obj = act_withdraw_tour_board(int(m.group(1)), int(m.group(2)), body)
+                    return send_json(self, code, obj)
             raise ApiError(404, "未知路由")
         except ApiError as e:
             send_json(self, e.code, {"error": e.msg})
@@ -2620,6 +3862,7 @@ def main():
     global DB_PATH
     DB_PATH = args.db
     init_db()
+    reconcile_all()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     print(f"剪裁单后端已启动: http://{args.host}:{args.port}  (db={args.db})")
@@ -2633,6 +3876,9 @@ def main():
     print("展板叠贴: POST /boards | GET /boards | GET /boards/{id} | "
           "POST /boards/{id}/paste | POST /boards/{id}/move | "
           "POST /boards/{id}/hang | POST /boards/{id}/withdraw")
+    print("巡展交接: POST /tours | GET /tours | GET /tours/{id} | "
+          "POST /tours/{id}/waybills | POST /tours/{id}/waybills/{wid}/scans | "
+          "POST /tours/{id}/boards/{bid}/withdraw")
     srv.serve_forever()
 
 

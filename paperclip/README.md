@@ -15,6 +15,15 @@
 > 到具体板格与纸层（含被盖住的层）并自动撤展，污损随实物隔离、完好板可重新
 > 挂展；每层保留原余料编号+基准格位与移动轨迹。详见文末「展板叠贴返修」一节；
 > 本机 HTTP 用例 `board_demo.py`、测试 `test_boards.py`（27 项）。
+>
+> **巡展交接（多场馆巡展）已并入本后端**：老师用现有展板开巡展单（教室起运板与
+> 在外接棒板可同单、整体受理/拒绝），登记注明发出/接收地点、计划板与每板直接前序
+> 的运单（普通段/接棒段/同前序备选）；场馆两端离线扫码、联网分次补传，消息编号
+> 巡展内唯一且重送返回原回执；服务端逐板认定“两端扫到 + 前序已是最近确认交接或
+> 有效未用起点”，先传后段自动级联、同次备选按登记先后裁决、失前序支路保留扫描并
+> 显示无法接续；回校逐板解除占用并关闭未履行接棒及下游，接棒确认使旧运单成为下一单
+> 起点凭据并立即生效；占用期间禁止贴纸/移层/挂展，重启与并发一致。详见文末
+> 「巡展交接」一节；可运行例子 `tour_demo.py`、测试 `test_tours.py`（31 项）。
 
 ## 运行
 
@@ -293,3 +302,205 @@ curl -X POST localhost:8000/boards/1/move -H 'Content-Type: application/json' -d
   重启后按板查询、幂等重放、召回记录均保持。`test_boards.py` 含 27 项
   （纯几何 5 + 登记/贴入/移贴/挂展返修/并发/重启 21 + 示例脚本 1），
   与 `test_scrapkit.py` 23 项合计 50 项全部通过。
+
+---
+
+# 巡展交接（多场馆巡展 · 两端扫码补传 · 逐板交接认定）
+
+纸艺教室把装好的展板分批送往几个场馆：两端扫码通常要等联网才补传，有的板回校、
+有的在场馆直接交给下一轮巡展。本子系统在既有展板/纸层台账之上加入**巡展单—运单—
+两端扫描—逐板认定**的交接链：老师可按单查清每块板**最后确认的保管方、交接凭据
+（运单+两端消息）、占用/接棒状态与每段缺扫/待前序/无法接续原因**，并知道哪些板
+已能在教室重新使用。所有写操作仍走同一把进程级 `LOCK` + `BEGIN IMMEDIATE` 事务，
+补扫引起的全部交接与板面使用权限在同一事务内一起生效，重启后可继续。
+
+## 运行与验证
+
+```bash
+python3 server.py --port 8000 --db paperclip.db   # 启动后端（巡展新表自动建立）
+python3 tour_demo.py                                # 可运行 HTTP 例子（自起自停，含重启）
+python3 test_tours.py                               # 31 项 unittest（HTTP+并发+重启+示例）
+```
+
+`tour_demo.py` 复用余料夹具并贴好甲/乙/丙/丁四块板，完整演示：**先传后段**
+（乙的 W3 与丙 T2 的 W7/W8/W10 扫描先于前序补齐、自动级联）、**分板回校**
+（甲、丁、乙先后单独回校并恢复挂展；丙经第二轮接棒后回校）、**在外接棒**
+（丙在河西馆由 T1→T2 同馆两轮负责人交接）、同前序备选按登记先后裁决
+（W7 中选、W8 无法接续；W6 晚就绪被判起点已用）、回校关闭未履行接棒及其下游
+（乙的 T3 预订、W15、W11）、消息重放/冲突/清单外拒绝与重启持久化。
+
+## 概念与状态机
+
+- **地点 `tour_locations`**：`CLASSROOM`（纸艺教室，固定代码与中文名，是教室起运的
+  起点和回校终点）与若干校外场馆（输入字符串时 code=名称；推荐传
+  `{"code":"V_B","name":"河西社区馆"}`，运单/开单引用时自动登记）。
+- **巡展单 `tours`**：老师用一组现有展板开单，状态恒为 `OPEN`（办理中；板的逐板
+  终点由已确认运单表达，旧单永久保留交接历史）。`code` 可选唯一编号（如
+  `T1-2026秋`），省略自动 `巡展单#id`；带 `request_id` 重放返回原回执。
+- **单内名单 `tour_boards`**（一份单可同时有两类板，`UNIQUE(tour_id,board_id)`）：
+  - `role=CLASSROOM` 教室起运板：开单时校验展板 `status=IDLE`（未挂展/已撤展）、
+    `board_layers>0`（有纸层）、无 `ACTIVE` 占用；开单即建 `tour_occupancies`
+    占用行（部分唯一索引保证一块板至多一条 ACTIVE），本单起点=教室且立即生效。
+  - `role=RELAY` 在外接棒板：必须给 `from_tour_id`（指定当前巡展单）与
+    `relay_venue`（约定接棒场馆）。校验该板有 ACTIVE 占用且当前办理单就是
+    `from_tour_id`、最后确认保管地是校外场馆（已确认到达校外且仍在巡展中），
+    且不存在 `WAITING_RELAY` 的后继预订——**每块在外的板只能从当前办理中的巡展
+    预订一个后继，尚未接棒的巡展不能再给该板预订后继**。名单初始
+    `WAITING_RELAY`、起点不生效；旧单接棒运单确认后转 `ACTIVE`、起点生效，
+    占用行的 `tour_id` 顺延到下一单（**全程保持占用**）。
+  - 名单生命周期：`ACTIVE`（在路径上）/ `WAITING_RELAY`（等待接棒）/
+    `RETURNED`（本单回校终点）/ `HANDED_RELAY`（本单接棒终点）/
+    `WITHDRAWN`（教室板无扫描单独撤出）/ `CANCELLED`（预订被回校关闭）。
+- **运单 `tour_waybills`**：属于一张巡展单，`seq` 为单内登记先后（备选裁决次序），
+  注明 `from_loc/to_loc`、`kind=NORMAL/RELAY`、可选 `next_tour_id` 与 `code/note`。
+  每块计划板一行 `tour_waybill_boards`，并带**直接前序** `pred`：
+  - `{"type":"START"}`：引用本板在本单的起点（教室或约定接棒场馆），本段发出地
+    必须等于该起点；
+  - `{"type":"WAYBILL","waybill_id":N}`：引用**本单已登记**、包含该板的运单，
+    且该前序运单的接收地点等于本段发出地。
+  - 结构纪律：普通运输 `from≠to`；**回教室运单与接棒运单是该板在旧单的终点**，
+    不能再以它们为前序在旧单开段；`RELAY` 必须指定 `next_tour_id`，且其每块板在
+    下一单有来自本单的 `WAITING_RELAY` 接棒登记、运单目的地与 `relay_venue` 一致；
+    接棒运单允许 `from=to`（同一场馆由两轮巡展负责人分别扫码办理）。
+  - **可以从同一个前序登记多张备选运单**处理临时改道（登记阶段互不排斥）。
+- **扫描消息 `tour_scan_messages` / 命中 `tour_scan_hits`**：两端各自补传在该运单
+  下实际扫到的板，可分多条消息补齐；`msg_id` 在巡展内唯一，消息绑定
+  `(waybill, end=FROM/TO, 板集合)`。同一 `(tour_id,msg_id)` 同运单、同端、同板集
+  重送返回**首次原回执**（回执快照存于消息行）；同号改任一项 → 409；
+  上报不在运单计划清单内的板 → 409。
+- **逐板认定 `tour_waybill_boards.confirm_state`**：
+  - `CONFIRMED`：该板在本段的交接成立，条件 = 两端都有扫描命中 **且** 直接前序
+    已是“它最近确认的交接”或“已经生效、尚未使用的起点”。确认时写
+    `confirm_op_seq`（全局 `/ops` 办理序）与命中的消息编号。
+  - `PENDING`：等待缺扫端/前序（查询给 `missing_ends` 与诊断码）。
+  - `BLOCKED`：结构性无法接续，带 `block_reason`；扫描命中与消息全部保留。
+  - 每次补传在同一事务内跑单板固定点认定：接棒起点生效 → 可确认段按前序分组、
+    **同组多备选同时就绪时按运单登记 `seq` 选最早一张**（同一次补传级联出的多个
+    就绪也如此），落选者立即 `ALTERNATIVE_NOT_SELECTED`；随后级联认定已补齐扫描
+    的后续段（前序没到时扫描一直保留）；最后把失前序支路与下游传播为
+    `START_ALREADY_USED / PREDECESSOR_NOT_LATEST / PREDECESSOR_BLOCKED /
+    RESERVATION_CANCELLED / BOOKING_CANCELLED / BOARD_WITHDRAWN` 等。
+    **后来就绪的旧备选不能改判**；逐板独立，同一运单另一块板短少不阻挡本站能
+    确认的板。
+- **终点副作用（与认定同事务）**：
+  - 回校段（接收地 `CLASSROOM`）确认 → 该板 ACTIVE 占用置 `RELEASED`
+    （只解除这一块板），本单名单 `RETURNED`；同时把该板所有 `WAITING_RELAY`
+    后继预订置 `CANCELLED`，阻断下一单内该板全部未确认下游段
+    （`RESERVATION_CANCELLED`）与旧单中为该预订登记的未履行接棒运单段
+    （`BOOKING_CANCELLED`）。
+  - 接棒段（`RELAY`）确认 → 对应下一单的接棒起点立即生效、占用顺延、旧单名单
+    `HANDED_RELAY`；旧单保留全部交接历史，迟到扫描与原消息重送不得改变已结束的
+    路径或占用。
+- **与既有展板接口的衔接**：只要板存在 ACTIVE 巡展占用，`POST /boards/{id}/paste`
+  （贴新纸）、`POST /boards/{id}/move`（作为来源或目标移入/移出纸层）、
+  `POST /boards/{id}/hang`（申请挂展）一律 409；撤展/报坏/污损联动等原有规则
+  继续适用（巡展中的板在开单时均为 IDLE，污损标记与报坏联动不变）。
+  `GET /boards` 与 `GET /boards/{id}` 新增 `tour` 块：`occupied`、
+  `reusable_in_classroom`、`custodian`（最后确认保管方地点）、`custody_basis`、
+  `current_tour_id`、`confirmed_path`（跨单已确认链，含每段运单/地点/消息/op 序）、
+  `pending_relay`。
+
+## HTTP API（巡展交接）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/tours` | 开巡展单（整体受理/拒绝）：`{code?,name?,note?,request_id?,locations?:[地点],boards:[{board_id,kind:"CLASSROOM"\|"RELAY", from_tour_id?, relay_venue?}]}` → 201 `{op_seq,tour}`；校验失败 400/404/409 且不落任何数据；同 `request_id` 重放原回执 |
+| GET | `/tours` | 全部巡展单（含每板名单状态、路径、保管方、各段诊断、运单、消息、事件与汇总） |
+| GET | `/tours/{id}` | 单张巡展单完整台账（老师逐板查清的主查询） |
+| POST | `/tours/{id}/waybills` | 登记运单：`{code?,note?,kind?:"NORMAL"\|"RELAY",next_tour_id?,from:地点,to:地点,boards:[{board_id,pred:{type:"START"\|{type:"WAYBILL",waybill_id}}}] ,request_id?}`；也接受 `board_ids`+`predecessors` 映射与地点 `{code,name}`；结构/资格任一不满足整次 4xx 回滚；`request_id` 幂等 |
+| POST | `/tours/{id}/waybills/{wid}/scans` | 一端补传扫描：`{msg_id,end:"FROM"\|"TO"（别名 origin/destination/发出/接收）,boards:[board_id...],request_id?}` → 200 `{message,settlements:[{board_id,newly_confirmed,newly_blocked,effects,tour_state}],tour}`；同 msg 同内容重放返回原回执；冲突 409；清单外 409 |
+| POST | `/tours/{id}/boards/{bid}/withdraw` | 教室起运板在**本单无任何扫描命中**时单独撤出并解除占用；已有扫描 409；RELAY 板 409；重复撤出幂等 |
+
+地点在请求中可写字符串（`"CLASSROOM"`/`"教室"` 或场馆码）或对象
+`{"code":"V_B","name":"河西社区馆"}`。错误响应统一 `{"error":"中文原因"}`，
+常见码：400 参数/同地点普通运输/缺前序；404 板/单/运单不存在；409 资格、占用、
+结构冲突、消息冲突、清单外板、终点续段、接棒约定不一致等。
+
+### 开单示例：一份单同时有教室板与在外接棒板
+
+```bash
+curl -s localhost:8000/tours -H 'Content-Type: application/json' -d '{
+  "code": "T1-2026秋", "name": "秋季巡展第一轮",
+  "boards": [
+    {"board_id": 1, "kind": "CLASSROOM"},
+    {"board_id": 2, "kind": "CLASSROOM"},
+    {"board_id": 3, "kind": "RELAY", "from_tour_id": 1,
+     "relay_venue": {"code": "V_B", "name": "河西社区馆"}}
+  ]}'
+# 201 {"op_seq":..,"tour":{"id":1,"boards":[
+#   {"board_id":1,"role":"CLASSROOM","state":"ACTIVE",...},
+#   {"board_id":3,"role":"RELAY","state":"WAITING_RELAY",
+#    "start":{"location":{"code":"V_B","name":"河西社区馆"},"effective":false}, ...}]}}
+```
+
+### 登记运单与每板直接前序
+
+```bash
+# W1：教室→城东馆，甲(#1)/乙(#2) 都引用本单起点
+curl -s localhost:8000/tours/1/waybills -H 'Content-Type: application/json' -d '{
+  "code": "YD-W1", "from": "CLASSROOM", "to": {"code":"V_A","name":"城东文化馆"},
+  "boards": [
+    {"board_id": 1, "pred": {"type": "START"}},
+    {"board_id": 2, "pred": {"type": "START"}}]}'
+# W3：乙的后段，前序引用本单已登记的 W1，且 W1 接收地 V_A = 本段发出地
+curl -s localhost:8000/tours/1/waybills -H 'Content-Type: application/json' -d '{
+  "from": {"code":"V_A","name":"城东文化馆"}, "to": {"code":"V_B","name":"河西社区馆"},
+  "boards": [{"board_id": 2, "pred": {"type": "WAYBILL", "waybill_id": 1}]}'
+# 同馆接棒运单（旧单 T1 → 预订下一单 T2，目的地必须=约定 V_B）
+curl -s localhost:8000/tours/1/waybills -H 'Content-Type: application/json' -d '{
+  "kind": "RELAY", "next_tour_id": 2,
+  "from": {"code":"V_B","name":"河西社区馆"}, "to": {"code":"V_B","name":"河西社区馆"},
+  "boards": [{"board_id": 3, "pred": {"type": "WAYBILL", "waybill_id": 6}}]}'
+```
+
+### 两端补传（可先传后段、可分次）与幂等重送
+
+```bash
+# 发出端（教室装车扫甲、乙）；msg_id 巡展内唯一
+curl -s localhost:8000/tours/1/waybills/1/scans -H 'Content-Type: application/json' -d '{
+  "msg_id": "m-w1-from", "end": "FROM", "boards": [1,2]}'
+# 接收端补传（城东馆）；此调用会在同一事务内级联认定已齐扫描的 W3/乙
+curl -s localhost:8000/tours/1/waybills/1/scans -H 'Content-Type: application/json' -d '{
+  "msg_id": "m-w1-to", "end": "TO", "boards": [1,2]}'
+# 原样重送 → 200 返回首次原回执（不新增消息/认定）
+curl -s localhost:8000/tours/1/waybills/1/scans -H 'Content-Type: application/json' -d '{
+  "msg_id": "m-w1-from", "end": "FROM", "boards": [1,2]}'
+# 同号改板集 → 409；上报清单外板 → 409
+```
+
+### 按单查询（逐板查清保管方与凭据）
+
+```bash
+curl -s localhost:8000/tours/1 | python3 -m json.tool
+# tour.boards[].confirmed_path[]：跨单已确认链（tour_id/waybill_id/from/to/message_ids/op_seq）
+# tour.boards[].custodian：最后确认保管方 {code,name,kind}；reusable_in_classroom：能否教室复用
+# tour.boards[].segments[]：每段 scan_ends（两端消息）、missing_ends、
+#   state（PENDING/CONFIRMED/BLOCKED）、diagnosis.{code,message,detail}
+#   码：CONFIRMED / MISSING_SCAN / READY / WAIT_START_EFFECTIVE / WAIT_PREDECESSOR /
+#       ALTERNATIVE_NOT_SELECTED / START_ALREADY_USED / PREDECESSOR_NOT_LATEST /
+#       PREDECESSOR_BLOCKED / RESERVATION_CANCELLED / BOOKING_CANCELLED / BOARD_WITHDRAWN
+curl -s localhost:8000/boards/3 | python3 -c 'import sys,json; print(json.dumps(json.load(sys.stdin)["tour"], ensure_ascii=False, indent=2))'
+```
+
+## 一致性与纪律（巡展部分）
+
+- 所有巡展写操作（开单、登记运单、补传扫描、撤出）都在进程级 `LOCK` 与
+  `BEGIN IMMEDIATE` 事务内串行提交；扫描事务把“消息落库 + 全部逐板认定 +
+  接棒生效/回校释放/预订关闭 + ops 台账”一次提交，**补扫引起的全部交接及板面
+  使用权限一起生效**，不存在半认定。`/ops` 自增 `seq` 即竞争请求的一致办理顺序
+  （`TOUR_OPENED/TOUR_WAYBILL_REGISTERED/TOUR_SCAN_MESSAGE/TOUR_SEGMENT_CONFIRMED/
+  TOUR_RELAY_HANDOVER/TOUR_BOARD_RETURNED/TOUR_RELAY_BOOKING_CANCELLED/
+  TOUR_BOARD_WITHDRAWN`）。
+- 认定是纯持久化状态机：板段状态、扫描命中、占用、名单状态全部落 SQLite；
+  服务启动时再跑一次全量 `reconcile_all()` 防御性收敛；重启后查询、消息原回执、
+  幂等键与未完成的等待链都保持，新补传从已持久化的前序继续级联。
+- 消息幂等以 `(tour_id,msg_id)` 唯一 + 原回执快照实现；开单/运单的 `request_id`
+  走既有 `idem` 表；并发测试覆盖 8 线程同消息重送（只落一条消息、同一回执）与
+  8 线程同板开单（恰好一个 201、其余 409、库中仅一张单）。
+- 旧单与旧路径只追加、不回改：回校/接棒确认后，迟到扫描（新消息）只保留命中，
+  不产生新的确认；同号重送永远返回原回执；被关闭支路的扫描仍可在查询中看到。
+- 测试：`python3 test_tours.py` 31 项（开单资格与原子拒绝 7、运单结构/前序/接棒
+  规则 7、两端补传与逐板认定/消息纪律/并发 6、回校释放/撤出/接口权限 3、
+  接棒 cascade/备选裁决/预订关闭/跨馆/历史不变 6、重启续办 1，另含 `tour_demo.py`
+  端到端 1）；与 `test_boards.py` 27 项、`test_scrapkit.py` 23 项合计
+  **81 项全部通过**。
