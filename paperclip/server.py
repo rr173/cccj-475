@@ -368,6 +368,191 @@ def render_steps(steps, W, H, mh, mv, face):
     return out
 
 
+# ---------------------------------------------------------------- 余料套料：几何与配料求解
+# 片形一律先归一化（最小行/列平移到 0），只允许“平移 + 直角旋转”，不允许镜像/拼接。
+PIECE_ROTATIONS = (0, 90, 180, 270)
+KIT_BATCH_MAX = 8
+KIT_PIECES_MAX = 4
+SOLVE_NODE_BUDGET = 400000
+
+
+def normalize_cells(cells):
+    cells = {(int(r), int(c)) for r, c in cells}
+    if not cells:
+        return frozenset()
+    mr = min(r for r, c in cells)
+    mc = min(c for r, c in cells)
+    return frozenset((r - mr, c - mc) for r, c in cells)
+
+
+def rotate_cw90(cells):
+    """行/列网格中顺时针 90°：(r,c) -> (c,-r)，再归一化。"""
+    return normalize_cells({(c, -r) for r, c in cells})
+
+
+def rotated_shape(cells, deg):
+    """返回按 deg（0/90/180/270）旋转并归一化后的排序格表。"""
+    k = (int(deg) // 90) % 4
+    s = normalize_cells(cells)
+    for _ in range(k):
+        s = rotate_cw90(s)
+    return sorted(s)
+
+
+def validate_piece_spec(p):
+    """校验一片申请：颜色 + 共边连通格形 + 允许旋转。返回规范化规格 dict。"""
+    if not isinstance(p, dict):
+        raise ApiError(400, "片规格必须是对象")
+    color = str(p.get("color", "")).strip()
+    if not color or len(color) > 20:
+        raise ApiError(400, "每片必须提供非空 color（颜色，<=20 字）")
+    raw = p.get("cells")
+    if raw is None:
+        raw = p.get("shape")  # 兼容以 shape 命名格形的调用方
+    if not isinstance(raw, list) or not (1 <= len(raw) <= 64):
+        raise ApiError(400, f"片 {color} 的 cells/shape 必须是 1~64 个格的列表")
+    cells = set()
+    for rc in raw:
+        if not isinstance(rc, (list, tuple)) or len(rc) != 2 or \
+                not all(isinstance(v, int) for v in rc):
+            raise ApiError(400, f"片 {color} 格坐标必须是 [r,c] 整数对")
+        r, c = rc
+        if not (-80 <= r <= 80 and -80 <= c <= 80):
+            raise ApiError(400, f"片 {color} 坐标越界")
+        cells.add((r, c))
+    if len(cells) != len(raw):
+        raise ApiError(400, f"片 {color} 格坐标重复")
+    norm = normalize_cells(cells)
+    if len(components(norm, 128, 128)) != 1:
+        raise ApiError(400, f"片 {color} 的格形必须共边连通（不能是多块拼接）")
+    rots = p.get("rotations", [0])
+    if not isinstance(rots, list) or not rots or \
+            any(r not in PIECE_ROTATIONS for r in rots) or len(set(rots)) != len(rots):
+        raise ApiError(400, f"片 {color} 的 rotations 只能取 0/90/180/270 且不重复")
+    return {"color": color, "shape": sorted(norm),
+            "rotations": sorted(int(r) for r in rots)}
+
+
+def piece_candidates(spec, lot):
+    """一片在一块余料上的全部合规落点候选。
+    lot = {'id', 'color', 'cells': set(基准格), 'free': set(当前可约格)}。
+    候选只使用 lot['free']（已排除预约/实取/坏格），返回
+    [{'scrap_id','rotation','dr','dc','cells':[...]}]，确定性排序。"""
+    if spec["color"] != lot["color"]:
+        return []
+    lot_cells = lot["cells"]
+    free = lot["free"]
+    rows = sorted({r for r, c in lot_cells})
+    cols = sorted({c for r, c in lot_cells})
+    out = []
+    for deg in spec["rotations"]:
+        shape = rotated_shape(spec["shape"], deg)
+        sr_max = max(r for r, c in shape)
+        sc_max = max(c for r, c in shape)
+        for dr in rows:  # 归一化后最小行=0，故原点行必为余料中某行
+            for dc in cols:
+                placed = [(r + dr, c + dc) for r, c in shape]
+                pset = set(placed)
+                if not pset <= lot_cells:
+                    continue
+                if not pset <= free:
+                    continue
+                # 额外保护：形状本身的外接范围不越界（子集判定已足够）
+                if dr + sr_max > max(rows) or dc + sc_max > max(cols):
+                    continue
+                out.append({"scrap_id": lot["id"], "rotation": deg,
+                            "dr": dr, "dc": dc, "cells": sorted(pset)})
+    out.sort(key=lambda q: (q["scrap_id"], q["rotation"], q["dr"], q["dc"]))
+    return out
+
+
+def solve_kits(kits, lots):
+    """为一批套料求“最多整套满足 + 同数优先名单靠前申请”的合规落点。
+    kits: [[piece_spec, ...], ...]（按名单顺序，每套 1~4 片）。
+    lots: 余料上下文列表（见 piece_candidates）。
+    返回 (chosen_indices, assignment)；assignment[(kit_i, piece_i)] = candidate。
+    找不到任何整套时 chosen=[]、assignment={}。落点任选第一组合规解。"""
+    n = len(kits)
+    # 预计算每片候选；无候选的片直接使所属套不可行
+    cand = {}
+    for ki, kit in enumerate(kits):
+        for pi, spec in enumerate(kit):
+            cs = []
+            for lot in lots:
+                cs.extend(piece_candidates(spec, lot))
+            cand[(ki, pi)] = cs
+
+    budget = [SOLVE_NODE_BUDGET]
+
+    def search_subset(subset):
+        """对给定套集合做联合不相交落位回溯；成功返回 assignment，否则 None。"""
+        keys = [(ki, pi) for ki in subset for pi in range(len(kits[ki]))]
+        # MRV：候选少的片先放（候选数为 0 立刻失败）
+        keys.sort(key=lambda k: (len(cand[k]), k[0], k[1]))
+        if any(not cand[k] for k in keys):
+            return None
+        busy = set()  # (scrap_id, r, c)，不同余料的同坐标格互不冲突
+        assign = {}
+
+        def bt(idx):
+            budget[0] -= 1
+            if budget[0] <= 0:
+                raise SolveBudget
+            if idx == len(keys):
+                return True
+            key = keys[idx]
+            for q in cand[key]:
+                cs = {(q["scrap_id"], r, c) for r, c in q["cells"]}
+                if cs & busy:
+                    continue
+                busy.update(cs)
+                assign[key] = q
+                if bt(idx + 1):
+                    return True
+                busy.difference_update(cs)
+                del assign[key]
+            return False
+
+        try:
+            ok = bt(0)
+        except SolveBudget:
+            return None
+        return assign if ok else None
+
+    # 先最大化套数 k，再按字典序枚举下标组合（最靠前的申请优先）
+    from itertools import combinations
+    for k in range(n, -1, -1):
+        for subset in combinations(range(n), k):
+            assign = search_subset(list(subset))
+            if assign is not None:
+                return list(subset), assign
+    return [], {}
+
+
+class SolveBudget(Exception):
+    pass
+
+
+def load_lot_context(conn):
+    """读取全部余料及其当前可约格（FREE 且非坏格）。"""
+    lots = []
+    for sc in conn.execute("SELECT * FROM scraps ORDER BY id"):
+        cells = {tuple(c) for c in json.loads(sc["cells_json"])}
+        status = {}
+        bad = set()
+        for row in conn.execute("SELECT r,c,status,bad FROM scrap_cells WHERE scrap_id=?",
+                                (sc["id"],)):
+            cell = (row["r"], row["c"])
+            status[cell] = row["status"]
+            if row["bad"]:
+                bad.add(cell)
+        free = {cell for cell in cells
+                if status.get(cell, "FREE") == "FREE" and cell not in bad}
+        lots.append({"id": sc["id"], "color": sc["color"], "cells": cells,
+                     "free": free, "_status": status, "_bad": bad})
+    return lots
+
+
 # ---------------------------------------------------------------- 数据库
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS papers(
@@ -397,6 +582,66 @@ CREATE TABLE IF NOT EXISTS steps(
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   paper_id INT, type TEXT, payload TEXT, created_at REAL);
+
+-- ===== 余料配套发放子系统 =====
+-- 每把已确认的 CUT 刀登记为一块余料（唯一来源 = 剪裁单+步骤号，每刀只入库一次）
+CREATE TABLE IF NOT EXISTS scraps(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  paper_id INT, sheet_id INT, seq INT,
+  color TEXT NOT NULL, width INT, height INT,
+  cells_json TEXT NOT NULL,          -- 该刀形状（纸张基准坐标，排序）
+  note TEXT DEFAULT '',
+  created_at REAL,
+  UNIQUE(sheet_id, seq));
+-- 余料格级台账：status = FREE(在库可约) / RESERVED(已被落点预约) / PICKED(实取已出库)
+-- bad=1 表示老师补登的污损格（可与任意 status 并存）
+CREATE TABLE IF NOT EXISTS scrap_cells(
+  scrap_id INT, r INT, c INT,
+  status TEXT DEFAULT 'FREE', bad INT DEFAULT 0,
+  PRIMARY KEY(scrap_id, r, c));
+CREATE TABLE IF NOT EXISTS scrap_damage(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scrap_id INT, cells_json TEXT, note TEXT,
+  request_id TEXT UNIQUE,
+  affected_json TEXT, created_at REAL);
+-- 一批有顺序的套料申请（最多 8 套）
+CREATE TABLE IF NOT EXISTS kit_batches(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ref TEXT UNIQUE,                   -- 可选幂等键 request_id
+  item_count INT, allocated_count INT,
+  result_json TEXT, created_at REAL);
+CREATE TABLE IF NOT EXISTS kits(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id INT, ord INT,             -- 批次名单内的顺序（0 起）
+  recipient TEXT DEFAULT '',         -- 学员（这一批能发给谁）
+  status TEXT,                       -- UNMATCHED/RESERVED/READY/SHORT/DISTRIBUTED/RECALL_PENDING/RECALLED
+  reason TEXT DEFAULT '',            -- 未配齐原因等
+  demand_json TEXT,                  -- 原始各片规格
+  distributed_at REAL, recall_json TEXT,
+  created_at REAL,
+  UNIQUE(batch_id, ord));
+CREATE TABLE IF NOT EXISTS kit_pieces(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kit_id INT, ord INT,               -- 片序号（与申请中 pieces 顺序一致）
+  color TEXT, shape_json TEXT, rotations_json TEXT,
+  status TEXT,                       -- RESERVED/PICKED/SCRAPPED/CANCELLED
+  current_placement_id INT,
+  picked_at REAL, pick_ref TEXT, bad_hit INT DEFAULT 0,
+  UNIQUE(kit_id, ord));
+CREATE TABLE IF NOT EXISTS placements(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kit_id INT, piece_id INT, scrap_id INT,
+  rotation INT, dr INT, dc INT,     -- 允许直角旋转（0/90/180/270）+ 平移（基准坐标）
+  cells_json TEXT,                  -- 落点实际占用的基准格
+  state TEXT,                       -- ACTIVE/PICKED/CANCELLED
+  damage_resolved INT DEFAULT 0,     -- 污损相交是否已处理（取消/判废/召回）
+  created_at REAL, picked_at REAL, pick_ref TEXT);
+-- 全局一致办理顺序台账（并发操作经全局锁+立即事务串行化，id 即办理序）
+CREATE TABLE IF NOT EXISTS ops(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT, ref TEXT, request_id TEXT, payload TEXT, created_at REAL);
+CREATE TABLE IF NOT EXISTS idem(
+  key TEXT PRIMARY KEY, code INT, response TEXT, created_at REAL);
 """
 
 
@@ -784,6 +1029,720 @@ def act_confirm_step(sid, seq, body):
             conn.close()
 
 
+# ---------------------------------------------------------------- 余料配套：序列化与业务动作
+def record_op(conn, kind, ref="", request_id=None, payload=None):
+    cur = conn.execute(
+        "INSERT INTO ops(kind,ref,request_id,payload,created_at) VALUES(?,?,?,?,?)",
+        (kind, str(ref), request_id,
+         json.dumps(payload or {}, ensure_ascii=False), time.time()))
+    return cur.lastrowid
+
+
+def idem_lookup(conn, key):
+    row = conn.execute("SELECT code,response FROM idem WHERE key=?", (key,)).fetchone()
+    return (row["code"], json.loads(row["response"])) if row else None
+
+
+def idem_store(conn, key, code, obj):
+    conn.execute("INSERT OR REPLACE INTO idem(key,code,response,created_at) VALUES(?,?,?,?)",
+                 (key, code, json.dumps(obj, ensure_ascii=False), time.time()))
+
+
+def placement_view(conn, p):
+    sc = conn.execute("SELECT id,paper_id,sheet_id,seq,color FROM scraps WHERE id=?",
+                      (p["scrap_id"],)).fetchone()
+    return {"placement_id": p["id"], "state": p["state"],
+            "damage_resolved": bool(p["damage_resolved"]),
+            "rotation": p["rotation"], "translation": [p["dr"], p["dc"]],
+            "cells": [list(c) for c in json.loads(p["cells_json"])],
+            "picked_at": p["picked_at"], "pick_ref": p["pick_ref"],
+            "source": ({"scrap_id": sc["id"], "paper_id": sc["paper_id"],
+                        "sheet_id": sc["sheet_id"], "seq": sc["seq"],
+                        "color": sc["color"]} if sc else None)}
+
+
+def scrap_json(conn, sid):
+    sc = conn.execute("SELECT * FROM scraps WHERE id=?", (sid,)).fetchone()
+    if not sc:
+        return None
+    cells = {tuple(c) for c in json.loads(sc["cells_json"])}
+    cell_rows = {(r["r"], r["c"]): r for r in
+                 conn.execute("SELECT * FROM scrap_cells WHERE scrap_id=?", (sid,))}
+    res_map = {}
+    for p in conn.execute("SELECT * FROM placements WHERE scrap_id=? AND state='ACTIVE'", (sid,)):
+        for cell in json.loads(p["cells_json"]):
+            res_map[(cell[0], cell[1])] = p
+    remaining = {cell for cell in cells if cell_rows[cell]["status"] != "PICKED"}
+    fragments = []
+    for comp in sorted(components(remaining, sc["width"], sc["height"]),
+                       key=lambda X: (min(X), len(X))):
+        fc = []
+        for cell in sorted(comp):
+            row = cell_rows[cell]
+            q = {"r": cell[0], "c": cell[1], "bad": bool(row["bad"])}
+            if row["status"] == "RESERVED":
+                q["state"] = "RESERVED"
+                p = res_map.get(cell)
+                if p:
+                    kp = conn.execute("SELECT ord FROM kit_pieces WHERE id=?",
+                                      (p["piece_id"],)).fetchone()
+                    q["reservation"] = {"placement_id": p["id"], "kit_id": p["kit_id"],
+                                        "piece_ord": kp["ord"] if kp else None}
+            else:
+                q["state"] = "FREE"  # FREE 格；坏格另由 bad 标出
+            fc.append(q)
+        fragments.append({"size": len(comp), "cells": fc,
+                          "reserved_cells": sum(1 for q in fc if q["state"] == "RESERVED"),
+                          "bad_cells": sum(1 for q in fc if q["bad"])})
+    counts = {"total": len(cells),
+              "picked": sum(1 for r in cell_rows.values() if r["status"] == "PICKED"),
+              "reserved": sum(1 for r in cell_rows.values() if r["status"] == "RESERVED"),
+              "free": sum(1 for r in cell_rows.values() if r["status"] == "FREE"),
+              "bad": sum(1 for r in cell_rows.values() if r["bad"])}
+    step = conn.execute(
+        "SELECT seq,type,status FROM steps WHERE sheet_id=? AND seq=?",
+        (sc["sheet_id"], sc["seq"])).fetchone()
+    sheet = conn.execute("SELECT id,status FROM sheets WHERE id=?",
+                         (sc["sheet_id"],)).fetchone()
+    reports = [{"id": r["id"], "cells": json.loads(r["cells_json"]), "note": r["note"],
+                "affected": json.loads(r["affected_json"] or "[]"), "at": r["created_at"]}
+               for r in conn.execute(
+                   "SELECT * FROM scrap_damage WHERE scrap_id=? ORDER BY id", (sid,))]
+    return {"id": sid, "paper_id": sc["paper_id"], "color": sc["color"], "note": sc["note"],
+            "source": {"sheet_id": sc["sheet_id"], "seq": sc["seq"],
+                       "sheet_status": sheet["status"] if sheet else None,
+                       "step_status": step["status"] if step else None,
+                       "step_type": step["type"] if step else None},
+            "width": sc["width"], "height": sc["height"],
+            "cells": [list(c) for c in sorted(cells)],
+            "counts": counts, "fragments": fragments, "damage_reports": reports,
+            "created_at": sc["created_at"]}
+
+
+def kit_json(conn, kid):
+    k = conn.execute("SELECT * FROM kits WHERE id=?", (kid,)).fetchone()
+    if not k:
+        return None
+    pieces, missing, affected = [], [], []
+    for kp in conn.execute("SELECT * FROM kit_pieces WHERE kit_id=? ORDER BY ord", (kid,)):
+        pls = [placement_view(conn, p) for p in
+               conn.execute("SELECT * FROM placements WHERE piece_id=? ORDER BY id", (kp["id"],))]
+        cur = None
+        if kp["current_placement_id"]:
+            p = conn.execute("SELECT * FROM placements WHERE id=?",
+                             (kp["current_placement_id"],)).fetchone()
+            if p:  # 无论 ACTIVE/PICKED 都是该片当前来源（取消的落点已在历史中）
+                cur = placement_view(conn, p)
+        if kp["status"] in ("CANCELLED", "SCRAPPED"):
+            missing.append(kp["ord"])
+        if kp["bad_hit"]:
+            affected.append(kp["ord"])
+        pieces.append({"ord": kp["ord"], "color": kp["color"],
+                       "shape": json.loads(kp["shape_json"]),
+                       "rotations": json.loads(kp["rotations_json"]),
+                       "status": kp["status"], "bad_hit": bool(kp["bad_hit"]),
+                       "picked_at": kp["picked_at"], "pick_ref": kp["pick_ref"],
+                       "current_placement": cur, "placements": pls})
+    return {"id": kid, "batch_id": k["batch_id"], "ord": k["ord"],
+            "recipient": k["recipient"], "status": k["status"], "reason": k["reason"],
+            "demand": json.loads(k["demand_json"] or "[]"),
+            "pieces": pieces, "missing_pieces": missing,
+            "affected_pieces": affected,
+            "distributed_at": k["distributed_at"],
+            "recall": json.loads(k["recall_json"]) if k["recall_json"] else None,
+            "created_at": k["created_at"]}
+
+
+def validate_coord_list(body, key="cells"):
+    raw = body.get(key)
+    if raw is None and body.get("cell") is not None:
+        raw = [body["cell"]]
+    if not isinstance(raw, list) or not raw:
+        raise ApiError(400, f"必须提供 {key}（基准格 [r,c] 列表）")
+    coords = []
+    for rc in raw:
+        if not isinstance(rc, (list, tuple)) or len(rc) != 2 or \
+                not all(isinstance(v, int) for v in rc):
+            raise ApiError(400, f"格坐标必须是 [r,c] 整数对: {rc!r}")
+        coords.append((rc[0], rc[1]))
+    if len(set(coords)) != len(coords):
+        raise ApiError(400, "污损格位重复")
+    return coords
+
+
+def act_register_scrap(body):
+    sheet_id, seq = body.get("sheet_id"), body.get("seq")
+    color = str(body.get("color", "")).strip()
+    note = str(body.get("note", ""))
+    if not isinstance(sheet_id, int) or not isinstance(seq, int):
+        raise ApiError(400, "必须提供整数 sheet_id 与 seq（原剪裁单及步骤号）")
+    if not color or len(color) > 20:
+        raise ApiError(400, "必须提供非空 color（实际收回余料的颜色，<=20 字）")
+    req = body.get("request_id")
+    if req is not None and not isinstance(req, str):
+        raise ApiError(400, "request_id 必须是字符串")
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if req:
+                hit = idem_lookup(conn, f"register:{req}")
+                if hit:
+                    return hit
+            step = conn.execute(
+                "SELECT st.payload,st.type,st.status AS step_status,s.paper_id AS paper_id "
+                "FROM steps st JOIN sheets s ON s.id=st.sheet_id "
+                "WHERE st.sheet_id=? AND st.seq=?", (sheet_id, seq)).fetchone()
+            if not step:
+                raise ApiError(404, f"剪裁单#{sheet_id} 步骤{seq} 不存在")
+            if step["type"] != "CUT":
+                raise ApiError(400, f"步骤{seq} 类型为 {step['type']}，只有已确认的 CUT 剪除步骤能登记余料")
+            if step["step_status"] != "CONFIRMED":
+                raise ApiError(409, f"步骤{seq} 尚未确认（status={step['step_status']}），不能登记余料")
+            existing = conn.execute("SELECT id FROM scraps WHERE sheet_id=? AND seq=?",
+                                    (sheet_id, seq)).fetchone()
+            if existing:  # 每刀只入库一次：重复登记幂等返回原余料（即使原单已被取代）
+                obj = {"idempotent": True, "scrap": scrap_json(conn, existing["id"])}
+                if req:
+                    idem_store(conn, f"register:{req}", 200, obj)
+                conn.commit()
+                return 200, obj
+            p = get_paper_row(conn, step["paper_id"])
+            cells = {tuple(c) for c in json.loads(step["payload"])["cells"]}
+            if not cells:
+                raise ApiError(409, "该剪除步骤没有格形数据")
+            cur = conn.execute(
+                "INSERT INTO scraps(paper_id,sheet_id,seq,color,width,height,cells_json,note,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (step["paper_id"], sheet_id, seq, color, p["width"], p["height"],
+                 json.dumps(sorted(cells), ensure_ascii=False), note, time.time()))
+            sid = cur.lastrowid
+            for r, c in sorted(cells):
+                conn.execute("INSERT INTO scrap_cells(scrap_id,r,c,status,bad) VALUES(?,?,?,'FREE',0)",
+                             (sid, r, c))
+            add_event(conn, step["paper_id"], "SCRAP_REGISTERED",
+                      {"scrap_id": sid, "sheet_id": sheet_id, "seq": seq,
+                       "color": color, "cells": len(cells)})
+            opseq = record_op(conn, "SCRAP_REGISTERED", sid, req,
+                              {"sheet_id": sheet_id, "seq": seq, "color": color, "cells": len(cells)})
+            obj = {"idempotent": False, "op_seq": opseq, "scrap": scrap_json(conn, sid)}
+            if req:
+                idem_store(conn, f"register:{req}", 201, obj)
+            conn.commit()
+            return 201, obj
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def act_list_scraps():
+    with LOCK:
+        conn = db()
+        try:
+            ids = [r["id"] for r in conn.execute("SELECT id FROM scraps ORDER BY id")]
+            return 200, {"scraps": [scrap_json(conn, i) for i in ids]}
+        finally:
+            conn.close()
+
+
+def act_get_scrap(sid):
+    with LOCK:
+        conn = db()
+        try:
+            obj = scrap_json(conn, sid)
+            if not obj:
+                raise ApiError(404, "余料编号不存在")
+            return 200, obj
+        finally:
+            conn.close()
+
+
+def _unmatched_reason(specs, lots):
+    for pi, spec in enumerate(specs):
+        cs = []
+        for lot in lots:
+            cs.extend(piece_candidates(spec, lot))
+        if not cs:
+            colors = sorted({l["color"] for l in lots})
+            if not any(l["color"] == spec["color"] for l in lots):
+                return (f"第{pi + 1}片需要颜色「{spec['color']}」，但在库没有同色余料"
+                        f"（在库颜色：{'、'.join(colors) if colors else '无'}）")
+            return f"第{pi + 1}片（{spec['color']}，{len(spec['shape'])}格）在同色余料上没有允许旋转方向内的合规落点"
+    ok, _ = solve_kits([specs], lots)
+    if not ok:
+        return "各片虽有候选格，但无法在同块余料不相交、不覆盖坏格/预约的条件下组成整套"
+    return "本批按“最多整套 + 名单靠前优先”录取，该申请未进入选中的最大集合"
+
+
+def act_create_kit_batch(body):
+    items = body.get("items")
+    if items is None:
+        items = body.get("applications")
+    if not isinstance(items, list) or not (1 <= len(items) <= KIT_BATCH_MAX):
+        raise ApiError(400, f"一批必须包含 1~{KIT_BATCH_MAX} 套申请（字段 items）")
+    ref = body.get("request_id")
+    if ref is not None and not isinstance(ref, str):
+        raise ApiError(400, "request_id 必须是字符串")
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if ref:
+                hit = idem_lookup(conn, f"batch:{ref}")
+                if hit:
+                    return hit
+            kits_spec = []
+            for i, item in enumerate(items):
+                if not isinstance(item, dict):
+                    raise ApiError(400, f"第 {i + 1} 套申请必须是对象")
+                recipient = str(item.get("recipient", item.get("student", "")) or "").strip()[:30]
+                pieces_raw = item.get("pieces")
+                if not isinstance(pieces_raw, list) or \
+                        not (1 <= len(pieces_raw) <= KIT_PIECES_MAX):
+                    raise ApiError(400, f"第 {i + 1} 套必须有 1~{KIT_PIECES_MAX} 片（pieces）")
+                specs = [validate_piece_spec(p) for p in pieces_raw]
+                kits_spec.append((recipient, specs))
+            lots = load_lot_context(conn)
+            chosen, assign = solve_kits([s for _r, s in kits_spec], lots)
+            chosen_set = set(chosen)
+            bid = conn.execute(
+                "INSERT INTO kit_batches(ref,item_count,allocated_count,created_at) VALUES(?,?,?,?)",
+                (ref, len(items), len(chosen), time.time())).lastrowid
+            kit_objs, allocated, unmatched = [], [], []
+            for i, (recipient, specs) in enumerate(kits_spec):
+                if i in chosen_set:
+                    kid = conn.execute(
+                        "INSERT INTO kits(batch_id,ord,recipient,status,reason,demand_json,created_at)"
+                        " VALUES(?,?,?,'RESERVED','',?,?)",
+                        (bid, i, recipient,
+                         json.dumps(specs, ensure_ascii=False), time.time())).lastrowid
+                    for pi, spec in enumerate(specs):
+                        q = assign[(i, pi)]
+                        kpid = conn.execute(
+                            "INSERT INTO kit_pieces(kit_id,ord,color,shape_json,rotations_json,status)"
+                            " VALUES(?,?,?,?,?, 'RESERVED')",
+                            (kid, pi, spec["color"], json.dumps(spec["shape"]),
+                             json.dumps(spec["rotations"]))).lastrowid
+                        plid = conn.execute(
+                            "INSERT INTO placements(kit_id,piece_id,scrap_id,rotation,dr,dc,"
+                            "cells_json,state,created_at) VALUES(?,?,?,?,?,?,?, 'ACTIVE', ?)",
+                            (kid, kpid, q["scrap_id"], q["rotation"], q["dr"], q["dc"],
+                             json.dumps(q["cells"]), time.time())).lastrowid
+                        conn.execute("UPDATE kit_pieces SET current_placement_id=? WHERE id=?",
+                                     (plid, kpid))
+                        for r, c in q["cells"]:
+                            conn.execute(
+                                "UPDATE scrap_cells SET status='RESERVED' "
+                                "WHERE scrap_id=? AND r=? AND c=?",
+                                (q["scrap_id"], r, c))
+                    kobj = kit_json(conn, kid)
+                    kit_objs.append(kobj)
+                    allocated.append({"kit_id": kid, "ord": i, "recipient": recipient,
+                                      "pieces": kobj["pieces"]})
+                else:
+                    reason = _unmatched_reason(specs, lots)
+                    kid = conn.execute(
+                        "INSERT INTO kits(batch_id,ord,recipient,status,reason,demand_json,created_at)"
+                        " VALUES(?,?,?,'UNMATCHED',?,?,?)",
+                        (bid, i, recipient, reason,
+                         json.dumps(specs, ensure_ascii=False), time.time())).lastrowid
+                    kobj = kit_json(conn, kid)
+                    kit_objs.append(kobj)
+                    unmatched.append({"kit_id": kid, "ord": i, "recipient": recipient,
+                                      "reason": reason})
+            opseq = record_op(conn, "KIT_BATCH_CREATED", bid, ref,
+                               {"items": len(items), "allocated": chosen,
+                                "unmatched": [u["ord"] for u in unmatched]})
+            result = {"batch_id": bid, "op_seq": opseq, "item_count": len(items),
+                      "allocated_count": len(chosen),
+                      "allocated": allocated, "unmatched": unmatched, "kits": kit_objs}
+            conn.execute("UPDATE kit_batches SET result_json=? WHERE id=?",
+                         (json.dumps({"allocated": chosen,
+                                      "unmatched": [u["ord"] for u in unmatched]},
+                                     ensure_ascii=False), bid))
+            if ref:
+                idem_store(conn, f"batch:{ref}", 201, result)
+            conn.commit()
+            return 201, result
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def act_list_kits():
+    with LOCK:
+        conn = db()
+        try:
+            ids = [r["id"] for r in conn.execute("SELECT id FROM kits ORDER BY id")]
+            return 200, {"kits": [kit_json(conn, i) for i in ids]}
+        finally:
+            conn.close()
+
+
+def act_get_kit(kid):
+    with LOCK:
+        conn = db()
+        try:
+            obj = kit_json(conn, kid)
+            if not obj:
+                raise ApiError(404, "套料单不存在")
+            return 200, obj
+        finally:
+            conn.close()
+
+
+def act_pick_piece(kid, pord, body):
+    req = body.get("request_id")
+    if req is not None and not isinstance(req, str):
+        raise ApiError(400, "request_id 必须是字符串")
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            kit = conn.execute("SELECT * FROM kits WHERE id=?", (kid,)).fetchone()
+            if not kit:
+                raise ApiError(404, "套料单不存在")
+            kp = conn.execute("SELECT * FROM kit_pieces WHERE kit_id=? AND ord=?",
+                               (kid, pord)).fetchone()
+            if not kp:
+                raise ApiError(404, f"套料单#{kid} 没有第 {pord} 片")
+            if kp["status"] == "PICKED":
+                conn.commit()  # 幂等重送：状态迁移只发生一次，绝不重复耗用
+                return 200, {"idempotent": True, "kit_id": kid, "piece_ord": pord,
+                             "kit": kit_json(conn, kid)}
+            if kp["status"] == "SCRAPPED":
+                raise ApiError(409, f"第 {pord} 片已因污损判废（原耗用保留），请请求补齐缺片")
+            if kp["status"] == "CANCELLED":
+                raise ApiError(409, f"第 {pord} 片的落点已因污损取消，请请求补齐缺片")
+            p = conn.execute("SELECT * FROM placements WHERE id=?",
+                             (kp["current_placement_id"],)).fetchone()
+            if not p or p["state"] != "ACTIVE":
+                raise ApiError(409, "该片没有有效的预约落点，不能实取")
+            pcells = [tuple(c) for c in json.loads(p["cells_json"])]
+            for r, c in pcells:
+                row = conn.execute(
+                    "SELECT status FROM scrap_cells WHERE scrap_id=? AND r=? AND c=?",
+                    (p["scrap_id"], r, c)).fetchone()
+                if not row or row["status"] != "RESERVED":
+                    raise ApiError(409, "预约格状态异常（可能已被报坏取消），不能实取")
+            now = time.time()
+            conn.execute("UPDATE placements SET state='PICKED', picked_at=?, pick_ref=? WHERE id=?",
+                         (now, req, p["id"]))
+            conn.execute("UPDATE kit_pieces SET status='PICKED', picked_at=?, pick_ref=? WHERE id=?",
+                         (now, req, kp["id"]))
+            for r, c in pcells:  # 预约只占格；实取这一刻才把格从库中移除
+                conn.execute(
+                    "UPDATE scrap_cells SET status='PICKED' WHERE scrap_id=? AND r=? AND c=? "
+                    "AND status='RESERVED'", (p["scrap_id"], r, c))
+            left = conn.execute(
+                "SELECT COUNT(*) n FROM kit_pieces WHERE kit_id=? AND status!='PICKED'",
+                (kid,)).fetchone()["n"]
+            if left == 0 and kit["status"] not in ("DISTRIBUTED", "RECALL_PENDING", "RECALLED"):
+                conn.execute("UPDATE kits SET status='READY' WHERE id=?", (kid,))
+            sc = conn.execute("SELECT paper_id FROM scraps WHERE id=?", (p["scrap_id"],)).fetchone()
+            add_event(conn, sc["paper_id"], "KIT_PIECE_PICKED",
+                      {"kit_id": kid, "piece_ord": pord, "scrap_id": p["scrap_id"],
+                       "placement_id": p["id"], "cells": pcells})
+            opseq = record_op(conn, "PIECE_PICKED", f"{kid}:{pord}", req,
+                              {"kit_id": kid, "piece_ord": pord, "placement_id": p["id"],
+                               "scrap_id": p["scrap_id"], "cells": [list(c) for c in pcells]})
+            conn.commit()
+            return 200, {"idempotent": False, "op_seq": opseq, "kit_id": kid,
+                         "piece_ord": pord, "kit": kit_json(conn, kid)}
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def act_distribute_kit(kid, body):
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            kit = conn.execute("SELECT * FROM kits WHERE id=?", (kid,)).fetchone()
+            if not kit:
+                raise ApiError(404, "套料单不存在")
+            if kit["status"] == "DISTRIBUTED":
+                conn.commit()
+                return 200, {"idempotent": True, "kit": kit_json(conn, kid)}
+            if kit["status"] in ("RECALL_PENDING", "RECALLED"):
+                raise ApiError(409, "该套已因污损标记召回，不能发放")
+            if kit["status"] == "UNMATCHED":
+                raise ApiError(409, "该申请未配齐，没有可发放的套料单")
+            not_picked = [r["ord"] for r in conn.execute(
+                "SELECT ord FROM kit_pieces WHERE kit_id=? AND status!='PICKED' ORDER BY ord",
+                (kid,))]
+            if not_picked:
+                raise ApiError(409, f"还有片未实际取齐（片序号 {not_picked}），整套合格片取齐后才可发放")
+            now = time.time()
+            conn.execute("UPDATE kits SET status='DISTRIBUTED', distributed_at=? WHERE id=?",
+                         (now, kid))
+            opseq = record_op(conn, "KIT_DISTRIBUTED", kid, body.get("request_id"),
+                              {"recipient": kit["recipient"]})
+            for r in conn.execute(
+                    "SELECT DISTINCT sc.paper_id pid FROM placements p "
+                    "JOIN scraps sc ON sc.id=p.scrap_id WHERE p.kit_id=?", (kid,)):
+                add_event(conn, r["pid"], "KIT_DISTRIBUTED",
+                          {"kit_id": kid, "recipient": kit["recipient"]})
+            conn.commit()
+            return 200, {"idempotent": False, "op_seq": opseq, "kit": kit_json(conn, kid)}
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def act_replenish_kit(kid, body):
+    req = body.get("request_id")
+    if req is not None and not isinstance(req, str):
+        raise ApiError(400, "request_id 必须是字符串")
+    only = body.get("pieces")
+    if only is not None and (not isinstance(only, list) or
+                             not all(isinstance(x, int) for x in only)):
+        raise ApiError(400, "pieces 必须是片序号整数列表（可省略表示补全部缺片）")
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if req:
+                hit = idem_lookup(conn, f"replenish:{kid}:{req}")
+                if hit:
+                    return hit
+            kit = conn.execute("SELECT * FROM kits WHERE id=?", (kid,)).fetchone()
+            if not kit:
+                raise ApiError(404, "套料单不存在")
+            if kit["status"] == "UNMATCHED":
+                raise ApiError(409, "未配齐的申请不占料，也没有补配流程；请重新提交套料申请")
+            if kit["status"] == "DISTRIBUTED":
+                raise ApiError(409, "已发放套料遇污损应走召回标记，不能直接补配")
+            if kit["status"] in ("RECALL_PENDING", "RECALLED"):
+                raise ApiError(409, "该套已进入召回流程")
+            miss = conn.execute(
+                "SELECT * FROM kit_pieces WHERE kit_id=? AND status IN ('CANCELLED','SCRAPPED') "
+                "ORDER BY ord", (kid,)).fetchall()
+            if only is not None:
+                miss = [m for m in miss if m["ord"] in only]
+                requested = set(only)
+                existing_missing = {m["ord"] for m in
+                                    conn.execute(
+                                        "SELECT ord FROM kit_pieces WHERE kit_id=? "
+                                        "AND status IN ('CANCELLED','SCRAPPED')", (kid,))}
+                unknown = requested - existing_missing
+                if unknown:
+                    raise ApiError(400, f"指定片 {sorted(unknown)} 不是缺片")
+            if not miss:
+                obj = {"changed": False, "reason": "当前没有需要补齐的缺片",
+                       "kit": kit_json(conn, kid)}
+                if req:
+                    idem_store(conn, f"replenish:{kid}:{req}", 200, obj)
+                conn.commit()
+                return 200, obj
+            specs = [{"color": m["color"], "shape": json.loads(m["shape_json"]),
+                      "rotations": json.loads(m["rotations_json"])} for m in miss]
+            lots = load_lot_context(conn)
+            chosen, assign = solve_kits([specs], lots)  # 缺片作为一组：有解才一并预约
+            if not chosen:
+                raise ApiError(409, "当前库中找不到能同时补齐全部缺片的合规落点；"
+                                    "未预约任何新落点，可在新余料入库或报坏释放后重试")
+            new_placements = []
+            for idx, m in enumerate(miss):
+                q = assign[(0, idx)]
+                plid = conn.execute(
+                    "INSERT INTO placements(kit_id,piece_id,scrap_id,rotation,dr,dc,"
+                    "cells_json,state,created_at) VALUES(?,?,?,?,?,?,?, 'ACTIVE', ?)",
+                    (kid, m["id"], q["scrap_id"], q["rotation"], q["dr"], q["dc"],
+                     json.dumps(q["cells"]), time.time())).lastrowid
+                conn.execute(
+                    "UPDATE kit_pieces SET status='RESERVED', current_placement_id=?, "
+                    "picked_at=NULL, pick_ref=NULL WHERE id=?", (plid, m["id"]))
+                for r, c in q["cells"]:
+                    conn.execute(
+                        "UPDATE scrap_cells SET status='RESERVED' WHERE scrap_id=? AND r=? AND c=?",
+                        (q["scrap_id"], r, c))
+                new_placements.append({"piece_ord": m["ord"], "placement": placement_view(
+                    conn, conn.execute("SELECT * FROM placements WHERE id=?", (plid,)).fetchone())})
+            conn.execute("UPDATE kits SET status='RESERVED' WHERE id=?", (kid,))
+            opseq = record_op(conn, "KIT_REPLENISH", kid, req,
+                              {"pieces": [m["ord"] for m in miss],
+                               "placements": [p["placement"]["placement_id"] for p in new_placements]})
+            obj = {"changed": True, "op_seq": opseq, "new_placements": new_placements,
+                   "kit": kit_json(conn, kid)}
+            if req:
+                idem_store(conn, f"replenish:{kid}:{req}", 200, obj)
+            conn.commit()
+            return 200, obj
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def act_recall_kit(kid, body):
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            kit = conn.execute("SELECT * FROM kits WHERE id=?", (kid,)).fetchone()
+            if not kit:
+                raise ApiError(404, "套料单不存在")
+            if kit["status"] == "RECALLED":
+                conn.commit()
+                return 200, {"idempotent": True, "kit": kit_json(conn, kid)}
+            if kit["status"] != "RECALL_PENDING":
+                raise ApiError(409, f"套料状态为 {kit['status']}，只有待召回(RECALL_PENDING)套料可确认召回")
+            conn.execute("UPDATE kits SET status='RECALLED' WHERE id=?", (kid,))
+            opseq = record_op(conn, "KIT_RECALLED", kid, body.get("request_id"), {})
+            conn.commit()
+            return 200, {"idempotent": False, "op_seq": opseq, "kit": kit_json(conn, kid)}
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def act_scrap_damage(sid, body):
+    coords = validate_coord_list(body)
+    note = str(body.get("note", ""))
+    req = body.get("request_id")
+    if req is not None and not isinstance(req, str):
+        raise ApiError(400, "request_id 必须是字符串")
+    with LOCK:
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if req:
+                hit = idem_lookup(conn, f"damage:{sid}:{req}")
+                if hit:
+                    return hit
+            sc = conn.execute("SELECT * FROM scraps WHERE id=?", (sid,)).fetchone()
+            if not sc:
+                raise ApiError(404, "余料编号不存在")
+            valid = {(r["r"], r["c"]) for r in
+                     conn.execute("SELECT r,c FROM scrap_cells WHERE scrap_id=?", (sid,))}
+            bad_coords = []
+            for cell in coords:
+                if cell not in valid:
+                    raise ApiError(400, f"基准格位 ({cell[0]},{cell[1]}) 不属于余料#{sid} 的形状")
+                bad_coords.append(list(cell))
+            did = conn.execute(
+                "INSERT INTO scrap_damage(scrap_id,cells_json,note,request_id,created_at)"
+                " VALUES(?,?,?,?,?)",
+                (sid, json.dumps(bad_coords), note, req, time.time())).lastrowid
+            for r, c in coords:
+                conn.execute("UPDATE scrap_cells SET bad=1 WHERE scrap_id=? AND r=? AND c=?",
+                             (sid, r, c))
+            coord_set = set(coords)
+            affected, recall_map = [], {}
+            for p in conn.execute(
+                    "SELECT * FROM placements WHERE scrap_id=? AND state IN ('ACTIVE','PICKED') "
+                    "ORDER BY id", (sid,)):
+                pcells = {tuple(c) for c in json.loads(p["cells_json"])}
+                hit_cells = sorted(pcells & coord_set)
+                if not hit_cells or p["damage_resolved"]:
+                    continue
+                kp = conn.execute("SELECT * FROM kit_pieces WHERE id=?",
+                                  (p["piece_id"],)).fetchone()
+                kit = conn.execute("SELECT * FROM kits WHERE id=?",
+                                   (p["kit_id"],)).fetchone()
+                if p["state"] == "ACTIVE":
+                    # 未取的片：取消该落点，释放其中完好格（坏格保留 bad 标记）
+                    conn.execute("UPDATE placements SET state='CANCELLED', damage_resolved=1 WHERE id=?",
+                                 (p["id"],))
+                    conn.execute("UPDATE kit_pieces SET status='CANCELLED', current_placement_id=NULL "
+                                 "WHERE id=?", (kp["id"],))
+                    for cell in pcells:
+                        row = conn.execute(
+                            "SELECT bad,status FROM scrap_cells WHERE scrap_id=? AND r=? AND c=?",
+                            (sid, cell[0], cell[1])).fetchone()
+                        if row["status"] == "RESERVED":
+                            conn.execute(
+                                "UPDATE scrap_cells SET status='FREE' WHERE scrap_id=? AND r=? AND c=?",
+                                (sid, cell[0], cell[1]))
+                    info = {"kit_id": kit["id"], "recipient": kit["recipient"],
+                            "piece_ord": kp["ord"], "placement_id": p["id"],
+                            "action": "PLACEMENT_CANCELLED",
+                            "released_cells": [list(c) for c in sorted(pcells - coord_set)],
+                            "damaged_cells": [list(c) for c in hit_cells]}
+                    affected.append(info)
+                    record_op(conn, "DAMAGE_CANCEL_PLACEMENT", p["id"], req, info)
+                else:  # PICKED：格已实取出库，原耗用保留
+                    conn.execute("UPDATE placements SET damage_resolved=1 WHERE id=?", (p["id"],))
+                    conn.execute("UPDATE kit_pieces SET bad_hit=1 WHERE id=?", (kp["id"],))
+                    if kit["status"] in ("DISTRIBUTED", "RECALL_PENDING"):
+                        conn.execute("UPDATE kits SET status='RECALL_PENDING' WHERE id=?", (kit["id"],))
+                        info = {"kit_id": kit["id"], "recipient": kit["recipient"],
+                                "piece_ord": kp["ord"], "placement_id": p["id"],
+                                "action": "KIT_RECALL", "damaged_cells": [list(c) for c in hit_cells]}
+                        affected.append(info)
+                        recall_map.setdefault(kit["id"], []).append(
+                            {"piece_ord": kp["ord"], "placement_id": p["id"],
+                             "scrap_id": sid, "cells": [list(c) for c in hit_cells],
+                             "damage_id": did})
+                        record_op(conn, "DAMAGE_KIT_RECALL", kit["id"], req, info)
+                        add_event(conn, sc["paper_id"], "KIT_RECALL_PENDING",
+                                  {"kit_id": kit["id"], "piece_ord": kp["ord"],
+                                   "damage_id": did})
+                    else:
+                        conn.execute("UPDATE kit_pieces SET status='SCRAPPED' WHERE id=?", (kp["id"],))
+                        if kit["status"] == "READY":
+                            conn.execute("UPDATE kits SET status='SHORT' WHERE id=?", (kit["id"],))
+                        info = {"kit_id": kit["id"], "recipient": kit["recipient"],
+                                "piece_ord": kp["ord"], "placement_id": p["id"],
+                                "action": "PIECE_SCRAPPED",
+                                "consumed_cells": [list(c) for c in sorted(pcells)],
+                                "damaged_cells": [list(c) for c in hit_cells]}
+                        affected.append(info)
+                        record_op(conn, "DAMAGE_PIECE_SCRAPPED", kp["id"], req, info)
+                        add_event(conn, sc["paper_id"], "KIT_PIECE_SCRAPPED", info)
+            for kid, hits in recall_map.items():
+                k = conn.execute("SELECT recall_json FROM kits WHERE id=?", (kid,)).fetchone()
+                recall = json.loads(k["recall_json"]) if k["recall_json"] else \
+                    {"at": time.time(), "affected": []}
+                recall.setdefault("reports", []).append({"damage_id": did, "at": time.time(),
+                                                         "cells": bad_coords})
+                recall["affected"].extend(hits)
+                conn.execute("UPDATE kits SET recall_json=? WHERE id=?",
+                             (json.dumps(recall, ensure_ascii=False), kid))
+            conn.execute("UPDATE scrap_damage SET affected_json=? WHERE id=?",
+                         (json.dumps(affected, ensure_ascii=False), did))
+            opseq = record_op(conn, "SCRAP_DAMAGE_REPORTED", sid, req,
+                              {"cells": bad_coords, "affected": affected})
+            obj = {"damage_id": did, "op_seq": opseq, "scrap_id": sid,
+                   "cells": bad_coords, "affected": affected, "scrap": scrap_json(conn, sid)}
+            if req:
+                idem_store(conn, f"damage:{sid}:{req}", 200, obj)
+            conn.commit()
+            return 200, obj
+        except ApiError:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def act_list_ops(limit=500):
+    with LOCK:
+        conn = db()
+        try:
+            rows = conn.execute("SELECT id,kind,ref,request_id,payload,created_at "
+                                "FROM ops ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return 200, {"ops": [{"seq": r["id"], "kind": r["kind"], "ref": r["ref"],
+                                  "request_id": r["request_id"],
+                                  "payload": json.loads(r["payload"] or "{}"),
+                                  "at": r["created_at"]} for r in reversed(rows)]}
+        finally:
+            conn.close()
+
+
 # ---------------------------------------------------------------- HTTP 层
 def send_json(h, code, obj):
     body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -844,6 +1803,23 @@ class Handler(BaseHTTPRequestHandler):
                     if not obj:
                         raise ApiError(404, "剪裁单不存在")
                     return send_json(self, 200, obj)
+                if path == "/scraps":
+                    code, obj = act_list_scraps()
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/scraps/(\d+)", path)
+                if m:
+                    code, obj = act_get_scrap(int(m.group(1)))
+                    return send_json(self, code, obj)
+                if path == "/kits":
+                    code, obj = act_list_kits()
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/kits/(\d+)", path)
+                if m:
+                    code, obj = act_get_kit(int(m.group(1)))
+                    return send_json(self, code, obj)
+                if path == "/ops":
+                    code, obj = act_list_ops()
+                    return send_json(self, code, obj)
             else:
                 body = self._body()
                 if path == "/papers":
@@ -860,6 +1836,32 @@ class Handler(BaseHTTPRequestHandler):
                 m = re.fullmatch(r"/sheets/(\d+)/steps/(\d+)/confirm", path)
                 if m:
                     code, obj = act_confirm_step(int(m.group(1)), int(m.group(2)), body)
+                    return send_json(self, code, obj)
+                if path in ("/scraps/register", "/scraps"):
+                    code, obj = act_register_scrap(body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/scraps/(\d+)/(?:damage|report)", path)
+                if m:
+                    code, obj = act_scrap_damage(int(m.group(1)), body)
+                    return send_json(self, code, obj)
+                if path == "/kits":
+                    code, obj = act_create_kit_batch(body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/kits/(\d+)/pieces/(\d+)/(?:pick|confirm)", path)
+                if m:
+                    code, obj = act_pick_piece(int(m.group(1)), int(m.group(2)), body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/kits/(\d+)/(?:distribute|issue)", path)
+                if m:
+                    code, obj = act_distribute_kit(int(m.group(1)), body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/kits/(\d+)/replenish", path)
+                if m:
+                    code, obj = act_replenish_kit(int(m.group(1)), body)
+                    return send_json(self, code, obj)
+                m = re.fullmatch(r"/kits/(\d+)/recall", path)
+                if m:
+                    code, obj = act_recall_kit(int(m.group(1)), body)
                     return send_json(self, code, obj)
             raise ApiError(404, "未知路由")
         except ApiError as e:
@@ -886,9 +1888,13 @@ def main():
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     print(f"剪裁单后端已启动: http://{args.host}:{args.port}  (db={args.db})")
-    print("路由: POST /papers | GET /papers/{id} | POST /papers/{id}/sheets | "
+    print("剪裁路由: POST /papers | GET /papers/{id} | POST /papers/{id}/sheets | "
           "POST /papers/{id}/restrictions | GET /papers/{id}/events | "
           "GET /sheets/{id} | POST /sheets/{id}/steps/{seq}/confirm")
+    print("余料配套: POST /scraps/register | GET /scraps | GET /scraps/{id} | "
+          "POST /scraps/{id}/damage | POST /kits | GET /kits | GET /kits/{id} | "
+          "POST /kits/{id}/pieces/{ord}/pick | POST /kits/{id}/distribute | "
+          "POST /kits/{id}/replenish | POST /kits/{id}/recall | GET /ops")
     srv.serve_forever()
 
 

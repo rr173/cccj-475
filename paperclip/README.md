@@ -4,6 +4,12 @@
 生成可安全交给学员的剪裁与换夹指引，并通过本机请求模拟裁剪、换夹、翻面与中途
 夹印限制变动（不控制任何硬件）。
 
+> **余料配套发放（拼贴课）已并入本后端**：按已确认剪除步骤登记每刀余料与颜色，
+> 批量申请套料（最多 8 套、每套最多 4 片），求解同块余料上的平移/直角旋转落点，
+> 支持按片实取、余料拆分查看、报坏取消/判废/召回与缺片补配、并发串行化与重启
+> 持久化。详见文末「余料配套发放」一节；示例 `scrap_demo.py`、测试
+> `test_scrapkit.py`。
+
 ## 运行
 
 ```bash
@@ -58,3 +64,93 @@ python3 demo.py                                    # 运行完整可跑示例（
 - 换夹搜索的候选为单边夹段，逐岛补齐锚点；新夹候选避开落夹瞬间仍被占用的边。
 - 裁剪只按整个连通去除区下刀（不把区域切碎），与“一次实际裁剪仅移除一个
   连通的未剪去除区”一致。
+
+---
+
+# 余料配套发放（拼贴课）
+
+窗花剪完后，把每一刀剪下的连通余料按**原纸张基准坐标**入库，老师按学员提交
+有顺序的套料申请；系统在同一块余料上用“平移 + 允许的直角旋转”为每片找合规
+落点（不镜像、不拼接、不压坏格、不占他人预约），整套配齐后按片实取、整套
+发放，并支持报坏取消/判废/召回与缺片补配。
+
+## 运行与验证
+
+```bash
+python3 server.py --port 8000 --db paperclip.db   # 启动后端（新表自动建立）
+python3 scrap_demo.py                              # 可走通的 HTTP 示例（自起自停，含重启）
+python3 test_scrapkit.py                           # 22 项 unittest（HTTP + 并发 + 重启 + 两个示例）
+```
+
+`scrap_demo.py` 的场景：12×10 样板五刀五块余料（朱红 H 形 7 格、藤紫 2×3、
+靛蓝 2×2、草绿四连、赭石多米诺）；第一刀在被新单取代的剪裁单#1 上确认仍可
+登记；6 套有序申请中 5 套整套录取、金色单格片进未配齐名单；实取红料左上格后
+H 形拆成碎片，另一套预约仍在大碎片上办理；紫片报坏取消落点后补配到避开坏格
+的新落点并发货；绿条发放后报坏 → 待召回；最后重启同一 db 核对套料单。
+
+## 概念与状态机
+
+- **余料 `scrap`**：唯一来源 `(sheet_id, seq)`，即一把已 `CONFIRMED` 的 `CUT`
+  步骤；`UNIQUE(sheet_id, seq)` 保证每刀只入库一次，原剪裁单后来被
+  `SUPERSEDED/INVALIDATED` 不影响登记。形状格直接取自该步骤的基准坐标 payload。
+- **格级台账 `scrap_cells`**：每格 `status ∈ FREE/RESERVED/PICKED` 加
+  `bad` 标记。预约只把格置为 `RESERVED`；**实取确认时才置 `PICKED` 出库**；
+  报坏置 `bad=1`（可与任意状态并存，已实取/已发放也能补登）。
+- **套料单 `kit`**：属于一个有序批次 `kit_batches`，带学员 `recipient` 与
+  名单序 `ord`。状态：
+  `UNMATCHED`（本批未整套录取，不占料）→ `RESERVED`（落点已预约、片未取齐）
+  → `READY`（各片均实取合格，待发放）→ `DISTRIBUTED`（已发放）；
+  未发期间报坏可使单片 `CANCELLED`（落点取消、完好格释放）或 `SCRAPPED`
+  （已取片判废、耗用保留），套单转 `SHORT/RESERVED` 并可 `replenish`；
+  已发套料报坏 → `RECALL_PENDING`（`recall.affected` 指出受影响片）→
+  `RECALLED`。
+- **片 `kit_piece` 与落点 `placement`**：每片保存需求色/归一化格形/允许旋转；
+  每次落位一行 `placements`（旋转角、平移、实际基准格、`ACTIVE/PICKED/CANCELLED`、
+  `damage_resolved`），套料单里保留全部历史落点与当前来源。
+
+## 配料求解规则
+
+- 片形先归一化到最小行/列为 0；候选 = 每个允许旋转角（0/90/180/270，纯旋转、
+  无镜像）后的形状在**同色**余料格集内的全部平移；要求落点格全部属于该余料且
+  当前 `FREE` 且非坏格。
+- 一批最多 8 套、每套最多 4 片；联合回溯（MRV + 确定性候选序）在全局既有预约
+  （库内 `RESERVED/PICKED/BAD`）之上求**最多整套数**；套数相同时按名单下标
+  字典序取最靠前的可行子集（例如 (0,1) 不可行才退 (0,2)）。选中后一次性落库，
+  未选中套进 `unmatched` 名单并附中文原因，不写任何预约格。
+- 补配把全部缺片作为一组：同一求解器、**有解才一并预约**，无解返回 409 且
+  不产生任何新落点。
+
+## HTTP API（余料配套）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/scraps/register`（ alias `POST /scraps`） | 登记一刀余料：`{sheet_id, seq, color, note?, request_id?}`；仅已确认 CUT；重复 `(sheet,seq)` 幂等返回原余料 |
+| GET | `/scraps` | 全部余料；每块按来源列出实取后剩余格的 4-邻接**碎片**，逐格标 `state=FREE/RESERVED`、`bad` 与 `reservation={kit_id,piece_ord,placement_id}`，附计数与报坏记录 |
+| GET | `/scraps/{id}` | 单块余料详情（同上） |
+| POST | `/scraps/{id}/damage`（alias `/report`） | 按基准格位补登污损：`{cells:[[r,c],...]}` 或 `{cell:[r,c]}`、`note?`、`request_id?`；自动取消/判废/召回相交片并返回 `affected` |
+| POST | `/kits` | 提交有序批次：`{items:[{recipient?, pieces:[{color, cells|shape, rotations}]}], request_id?}`（也接受 `applications`/`student`）；返回 `batch_id, allocated_count, allocated[], unmatched[], kits[]` |
+| GET | `/kits` | 全部套料单（含 UNMATCHED） |
+| GET | `/kits/{id}` | 套料单：各片需求、状态、当前/历史落点、来源（余料/剪裁单/步骤/颜色）、`missing_pieces`、`affected_pieces`、`recall`、发放时间 |
+| POST | `/kits/{id}/pieces/{ord}/pick`（alias `/confirm`） | 按片确认实取：`{request_id?}`；状态迁移幂等，重送不重复耗用；全部合格片取齐后套单转 `READY` |
+| POST | `/kits/{id}/distribute`（alias `/issue`） | 整套合格片取齐后发放；否则 409 并列出未取片 |
+| POST | `/kits/{id}/replenish` | 补齐缺片：`{pieces?:[ord...], request_id?}`；有解才原子预约新落点，无解 409 |
+| POST | `/kits/{id}/recall` | 确认召回 `RECALL_PENDING → RECALLED`（重复调用幂等） |
+| GET | `/ops` | 全局办理台账（自增 `seq` 即所有状态变更的一致办理顺序，含并发操作） |
+
+所有写操作在同一把进程级 `LOCK` + `BEGIN IMMEDIATE` 事务内串行提交，配合
+状态机迁移守卫与 `request_id` 幂等表，并发的预约/实取/报坏/发放只产生一个
+一致顺序；取料确认以 `RESERVED→PICKED` 单次迁移保证重放不重复耗用
+（`test_scrapkit.ConcurrencyTests` 用 8 线程同键重送、两批抢同一落点、
+4 线程同批次键验证）。
+
+## 设计取舍（余料部分）
+
+- 占用真相以 `scrap_cells` 格状态为准，`placements` 只记录“哪片占了哪些格”；
+  因此实取把一片从余料中移除后，碎片拆分只是查询时的连通分量计算，其他预约
+  无需迁移即可在其所在碎片上继续办理。
+- 求解器是小规模精确枚举（最多 2^8 个子集 × ≤32 片回溯，带节点预算），
+  落点取第一个合规解；教室规模（≤8 套/≤4 片、余料为单刀连通区）足够，
+  且优先保证“套数最多 + 名单靠前”的全局目标而非贪心先到先得。
+- 污损是独立于库存状态的 `bad` 标记：已实取格保留 `PICKED`（耗用不回滚），
+  已发放套料走召回而非改账；旧落点用 `damage_resolved` 与历史行隔离，
+  补配后的新落点不会被旧格位的重复报坏误伤。
